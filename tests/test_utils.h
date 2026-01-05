@@ -22,11 +22,10 @@
         ASSERT_MSG((strcmp(_reply->str, _str) == 0), _ctx->errstr);            \
     }
 
-#define CHECK_REPLY_OK(_ctx, _reply)                                           \
-    { CHECK_REPLY_STATUS(_ctx, _reply, "OK") }
+#define CHECK_REPLY_OK(_ctx, _reply) {CHECK_REPLY_STATUS(_ctx, _reply, "OK")}
 
 #define CHECK_REPLY_QUEUED(_ctx, _reply)                                       \
-    { CHECK_REPLY_STATUS(_ctx, _reply, "QUEUED") }
+    {CHECK_REPLY_STATUS(_ctx, _reply, "QUEUED")}
 
 #define CHECK_REPLY_INT(_ctx, _reply, _value)                                  \
     {                                                                          \
@@ -70,3 +69,8 @@
     { assert(strncmp(_s1, _s2, strlen(_s2)) == 0); }
 
 #endif
+
+struct redisClusterContext;
+
+void load_redis_version(redisClusterContext *cc);
+int redis_version_less_than(int major, int minor);

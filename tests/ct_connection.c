@@ -13,30 +13,51 @@
 #define CLUSTER_USERNAME "default"
 #define CLUSTER_PASSWORD "secretword"
 
+int connect_success_counter;
+int connect_failure_counter;
+void connect_callback(const redisContext *c, int status) {
+    (void)c;
+    if (status == REDIS_OK)
+        connect_success_counter++;
+    else
+        connect_failure_counter++;
+}
+void reset_counters(void) {
+    connect_success_counter = connect_failure_counter = 0;
+}
+
 // Connecting to a password protected cluster and
 // providing a correct password.
-void test_password_ok() {
+void test_password_ok(void) {
     redisClusterContext *cc = redisClusterContextInit();
     assert(cc);
     redisClusterSetOptionAddNodes(cc, CLUSTER_NODE_WITH_PASSWORD);
     redisClusterSetOptionPassword(cc, CLUSTER_PASSWORD);
+    redisClusterSetConnectCallback(cc, connect_callback);
 
     int status;
     status = redisClusterConnect2(cc);
     ASSERT_MSG(status == REDIS_OK, cc->errstr);
+    assert(connect_success_counter == 1); // for CLUSTER NODES
+    load_redis_version(cc);
+    assert(connect_success_counter == 2); // for checking redis version
 
     // Test connection
     redisReply *reply;
     reply = redisClusterCommand(cc, "SET key1 Hello");
     CHECK_REPLY_OK(cc, reply);
     freeReplyObject(reply);
-
     redisClusterFree(cc);
+
+    // Check counters incremented by connect callback
+    assert(connect_success_counter == 3); // for SET (to a different node)
+    assert(connect_failure_counter == 0);
+    reset_counters();
 }
 
 // Connecting to a password protected cluster and
 // providing wrong password.
-void test_password_wrong() {
+void test_password_wrong(void) {
     redisClusterContext *cc = redisClusterContextInit();
     assert(cc);
     redisClusterSetOptionAddNodes(cc, CLUSTER_NODE_WITH_PASSWORD);
@@ -47,14 +68,17 @@ void test_password_wrong() {
     assert(status == REDIS_ERR);
 
     assert(cc->err == REDIS_ERR_OTHER);
-    assert(strncmp(cc->errstr, "WRONGPASS", 9) == 0);
+    if (redis_version_less_than(6, 0))
+        assert(strcmp(cc->errstr, "ERR invalid password") == 0);
+    else
+        assert(strncmp(cc->errstr, "WRONGPASS", 9) == 0);
 
     redisClusterFree(cc);
 }
 
 // Connecting to a password protected cluster and
 // not providing any password.
-void test_password_missing() {
+void test_password_missing(void) {
     redisClusterContext *cc = redisClusterContextInit();
     assert(cc);
     redisClusterSetOptionAddNodes(cc, CLUSTER_NODE_WITH_PASSWORD);
@@ -72,7 +96,9 @@ void test_password_missing() {
 
 // Connect to a cluster and authenticate using username and password,
 // i.e. 'AUTH <username> <password>'
-void test_username_ok() {
+void test_username_ok(void) {
+    if (redis_version_less_than(6, 0))
+        return;
 
     // Connect to the cluster using username and password
     redisClusterContext *cc = redisClusterContextInit();
@@ -93,7 +119,10 @@ void test_username_ok() {
 }
 
 // Test of disabling the use of username after it was enabled.
-void test_username_disabled() {
+void test_username_disabled(void) {
+    if (redis_version_less_than(6, 0))
+        return;
+
     redisClusterContext *cc = redisClusterContextInit();
     assert(cc);
     redisClusterSetOptionAddNodes(cc, CLUSTER_NODE_WITH_PASSWORD);
@@ -126,7 +155,7 @@ void test_username_disabled() {
 }
 
 // Connect and handle two clusters simultaneously
-void test_multicluster() {
+void test_multicluster(void) {
     int ret;
     redisReply *reply;
 
@@ -174,6 +203,104 @@ void test_multicluster() {
     redisClusterFree(cc2);
 }
 
+/* Connect to a non-routable address which results in a connection timeout. */
+void test_connect_timeout(void) {
+    struct timeval timeout = {0, 200000};
+
+    redisClusterContext *cc = redisClusterContextInit();
+    assert(cc);
+
+    /* Configure a non-routable IP address and a timeout */
+    redisClusterSetOptionAddNodes(cc, "192.168.0.0:7000");
+    redisClusterSetOptionConnectTimeout(cc, timeout);
+    redisClusterSetConnectCallback(cc, connect_callback);
+
+    int status = redisClusterConnect2(cc);
+    assert(status == REDIS_ERR);
+    assert(cc->err == REDIS_ERR_IO);
+    assert(strcmp(cc->errstr, "Connection timed out") == 0);
+    assert(connect_success_counter == 0);
+    assert(connect_failure_counter == 1);
+    reset_counters();
+
+    redisClusterFree(cc);
+}
+
+/* Connect using a pre-configured command timeout */
+void test_command_timeout(void) {
+    struct timeval timeout = {0, 10000};
+
+    redisClusterContext *cc = redisClusterContextInit();
+    assert(cc);
+    redisClusterSetOptionAddNodes(cc, CLUSTER_NODE);
+    redisClusterSetOptionTimeout(cc, timeout);
+
+    int status = redisClusterConnect2(cc);
+    ASSERT_MSG(status == REDIS_OK, cc->errstr);
+
+    redisClusterNodeIterator ni;
+    redisClusterInitNodeIterator(&ni, cc);
+    redisClusterNode *node = redisClusterNodeNext(&ni);
+    assert(node);
+
+    /* Simulate a command timeout */
+    redisReply *reply;
+    reply = redisClusterCommandToNode(cc, node, "DEBUG SLEEP 0.2");
+    assert(reply == NULL);
+    assert(cc->err == REDIS_ERR_IO);
+
+    /* Make sure debug sleep is done before leaving testcase */
+    for (int i = 0; i < 20; ++i) {
+        reply = redisClusterCommandToNode(cc, node, "SET key1 Hello");
+        if (reply && reply->type == REDIS_REPLY_STATUS)
+            break;
+    }
+    CHECK_REPLY_OK(cc, reply);
+    freeReplyObject(reply);
+
+    redisClusterFree(cc);
+}
+
+/* Connect and configure a command timeout while connected. */
+void test_command_timeout_set_while_connected(void) {
+    struct timeval timeout = {0, 10000};
+
+    redisClusterContext *cc = redisClusterContextInit();
+    assert(cc);
+    redisClusterSetOptionAddNodes(cc, CLUSTER_NODE);
+
+    int status = redisClusterConnect2(cc);
+    ASSERT_MSG(status == REDIS_OK, cc->errstr);
+
+    redisClusterNodeIterator ni;
+    redisClusterInitNodeIterator(&ni, cc);
+    redisClusterNode *node = redisClusterNodeNext(&ni);
+    assert(node);
+
+    redisReply *reply;
+    reply = redisClusterCommandToNode(cc, node, "DEBUG SLEEP 0.2");
+    CHECK_REPLY_OK(cc, reply);
+    freeReplyObject(reply);
+
+    /* Set command timeout while connected */
+    redisClusterSetOptionTimeout(cc, timeout);
+
+    reply = redisClusterCommandToNode(cc, node, "DEBUG SLEEP 0.2");
+    assert(reply == NULL);
+    assert(cc->err == REDIS_ERR_IO);
+
+    /* Make sure debug sleep is done before leaving testcase */
+    for (int i = 0; i < 20; ++i) {
+        reply = redisClusterCommandToNode(cc, node, "SET key1 Hello");
+        if (reply && reply->type == REDIS_REPLY_STATUS)
+            break;
+    }
+    CHECK_REPLY_OK(cc, reply);
+    freeReplyObject(reply);
+
+    redisClusterFree(cc);
+}
+
 //------------------------------------------------------------------------------
 // Async API
 //------------------------------------------------------------------------------
@@ -215,7 +342,7 @@ void commandCallback(redisClusterAsyncContext *cc, void *r, void *privdata) {
 
 // Connecting to a password protected cluster using
 // the async API, providing correct password.
-void test_async_password_ok() {
+void test_async_password_ok(void) {
     redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
     assert(acc);
     redisClusterAsyncSetConnectCallback(acc, callbackExpectOk);
@@ -244,51 +371,43 @@ void test_async_password_ok() {
     event_base_free(base);
 }
 
-// Connecting to a password protected cluster using
-// the async API, providing wrong password.
-void test_async_password_wrong() {
+/* Connect to a password protected cluster using the wrong password.
+   An eventloop is not attached since it is not needed is this case. */
+void test_async_password_wrong(void) {
     redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
     assert(acc);
-    redisClusterAsyncSetConnectCallback(acc, callbackExpectOk);
-    redisClusterAsyncSetDisconnectCallback(acc, callbackExpectOk);
     redisClusterSetOptionAddNodes(acc->cc, CLUSTER_NODE_WITH_PASSWORD);
     redisClusterSetOptionPassword(acc->cc, "faultypass");
-
-    struct event_base *base = event_base_new();
-    redisClusterLibeventAttach(acc, base);
 
     int ret;
     ret = redisClusterConnect2(acc->cc);
     assert(ret == REDIS_ERR);
     assert(acc->err == REDIS_OK); // TODO: This must be wrong!
     assert(acc->cc->err == REDIS_ERR_OTHER);
-    assert(strncmp(acc->cc->errstr, "WRONGPASS", 6) == 0);
+    if (redis_version_less_than(6, 0))
+        assert(strcmp(acc->cc->errstr, "ERR invalid password") == 0);
+    else
+        assert(strncmp(acc->cc->errstr, "WRONGPASS", 9) == 0);
 
     // No connection
     ExpectedResult r;
     ret = redisClusterAsyncCommand(acc, commandCallback, &r, "SET key1 Hello");
     assert(ret == REDIS_ERR);
     assert(acc->err == REDIS_ERR_OTHER);
-    assert(strcmp(acc->errstr, "node get by table error") == 0);
-
-    event_base_dispatch(base);
+    assert(strcmp(acc->errstr, "slotmap not available") == 0);
 
     redisClusterAsyncFree(acc);
-    event_base_free(base);
 }
 
-// Connecting to a password protected cluster using
-// the async API, not providing a password.
-void test_async_password_missing() {
+/* Connect to a password protected cluster without providing a password.
+   An eventloop is not attached since it is not needed is this case. */
+void test_async_password_missing(void) {
     redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
     assert(acc);
     redisClusterAsyncSetConnectCallback(acc, callbackExpectOk);
     redisClusterAsyncSetDisconnectCallback(acc, callbackExpectOk);
     redisClusterSetOptionAddNodes(acc->cc, CLUSTER_NODE_WITH_PASSWORD);
     // Password not configured
-
-    struct event_base *base = event_base_new();
-    redisClusterLibeventAttach(acc, base);
 
     int ret;
     ret = redisClusterConnect2(acc->cc);
@@ -302,16 +421,15 @@ void test_async_password_missing() {
     ret = redisClusterAsyncCommand(acc, commandCallback, &r, "SET key1 Hello");
     assert(ret == REDIS_ERR);
     assert(acc->err == REDIS_ERR_OTHER);
-    assert(strcmp(acc->errstr, "node get by table error") == 0);
-
-    event_base_dispatch(base);
+    assert(strcmp(acc->errstr, "slotmap not available") == 0);
 
     redisClusterAsyncFree(acc);
-    event_base_free(base);
 }
 
 // Connect to a cluster and authenticate using username and password
-void test_async_username_ok() {
+void test_async_username_ok(void) {
+    if (redis_version_less_than(6, 0))
+        return;
 
     // Connect to the cluster using username and password
     redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
@@ -355,7 +473,7 @@ void test_async_username_ok() {
 }
 
 // Connect and handle two clusters simultaneously using the async API
-void test_async_multicluster() {
+void test_async_multicluster(void) {
     int ret;
 
     redisClusterAsyncContext *acc1 = redisClusterAsyncContextInit();
@@ -420,7 +538,66 @@ void test_async_multicluster() {
     event_base_free(base);
 }
 
-int main() {
+/* Connect to a non-routable address which results in a connection timeout. */
+void test_async_connect_timeout(void) {
+    struct timeval timeout = {0, 200000};
+
+    redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
+    assert(acc);
+
+    /* Configure a non-routable IP address and a timeout */
+    redisClusterSetOptionAddNodes(acc->cc, "192.168.0.0:7000");
+    redisClusterSetOptionConnectTimeout(acc->cc, timeout);
+
+    struct event_base *base = event_base_new();
+    redisClusterLibeventAttach(acc, base);
+
+    int status = redisClusterConnect2(acc->cc);
+    assert(status == REDIS_ERR);
+    assert(acc->cc->err == REDIS_ERR_IO);
+    assert(strcmp(acc->cc->errstr, "Connection timed out") == 0);
+
+    event_base_dispatch(base);
+
+    redisClusterAsyncFree(acc);
+    event_base_free(base);
+}
+
+/* Connect using a pre-configured command timeout */
+void test_async_command_timeout(void) {
+    struct timeval timeout = {0, 10000};
+
+    redisClusterAsyncContext *acc = redisClusterAsyncContextInit();
+    assert(acc);
+    redisClusterSetOptionAddNodes(acc->cc, CLUSTER_NODE);
+    redisClusterSetOptionTimeout(acc->cc, timeout);
+
+    struct event_base *base = event_base_new();
+    redisClusterLibeventAttach(acc, base);
+
+    int status = redisClusterConnect2(acc->cc);
+    assert(status == REDIS_OK);
+    assert(acc->cc->err == 0);
+
+    redisClusterNodeIterator ni;
+    redisClusterInitNodeIterator(&ni, acc->cc);
+    redisClusterNode *node = redisClusterNodeNext(&ni);
+    assert(node);
+
+    /* Simulate a command timeout and expect a timeout error */
+    ExpectedResult r = {
+        .noreply = true, .errstr = "Timeout", .disconnect = true};
+    status = redisClusterAsyncCommandToNode(acc, node, commandCallback, &r,
+                                            "DEBUG SLEEP 0.2");
+    assert(status == REDIS_OK);
+
+    event_base_dispatch(base);
+
+    redisClusterAsyncFree(acc);
+    event_base_free(base);
+}
+
+int main(void) {
 
     test_password_ok();
     test_password_wrong();
@@ -428,12 +605,17 @@ int main() {
     test_username_ok();
     test_username_disabled();
     test_multicluster();
+    test_connect_timeout();
+    test_command_timeout();
+    test_command_timeout_set_while_connected();
 
     test_async_password_ok();
     test_async_password_wrong();
     test_async_password_missing();
     test_async_username_ok();
     test_async_multicluster();
+    test_async_connect_timeout();
+    test_async_command_timeout();
 
     return 0;
 }

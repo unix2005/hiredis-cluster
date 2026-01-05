@@ -27,9 +27,9 @@ INSTALL_PKGCONF_PATH= $(INSTALL_LIBRARY_PATH)/$(PKGCONF_PATH)
 # Fallback to gcc when $CC is not in $PATH.
 CC:=$(shell sh -c 'type $${CC%% *} >/dev/null 2>/dev/null && echo $(CC) || echo gcc')
 OPTIMIZATION?=-O3
-WARNINGS=-Wall -W -Wstrict-prototypes -Wwrite-strings
+WARNINGS=-Wall -Wextra -pedantic -Werror -Wstrict-prototypes -Wwrite-strings -Wno-missing-field-initializers
 DEBUG_FLAGS?= -g -ggdb
-REAL_CFLAGS=$(OPTIMIZATION) -fPIC $(CFLAGS) $(WARNINGS) $(DEBUG_FLAGS)
+REAL_CFLAGS=$(OPTIMIZATION) -std=c99 -fPIC $(CFLAGS) $(WARNINGS) $(DEBUG_FLAGS)
 REAL_LDFLAGS=$(LDFLAGS)
 
 DYLIBSUFFIX=so
@@ -72,13 +72,14 @@ endif
 
 all: $(DYLIBNAME) $(SSL_DYLIBNAME) $(STLIBNAME) $(SSL_STLIBNAME) $(PKGCONFNAME) $(SSL_PKGCONFNAME)
 
-# Deps (use make dep to generate this)
+# Deps (use `USE_SSL=1 make dep` to generate this)
 adlist.o: adlist.c adlist.h hiutil.h
-command.o: command.c command.h adlist.h hiarray.h hiutil.h win32.h
+command.o: command.c command.h adlist.h cmddef.h hiarray.h hiutil.h \
+ win32.h
 crc16.o: crc16.c hiutil.h
 dict.o: dict.c dict.h
 hiarray.o: hiarray.c hiarray.h hiutil.h
-hircluster.o: hircluster.c adlist.h command.h dict.h hiarray.h \
+hircluster.o: hircluster.c adlist.h command.h cmddef.h dict.h hiarray.h \
  hircluster.h hiutil.h win32.h
 hiutil.o: hiutil.c hiutil.h win32.h
 hircluster_ssl.o: hircluster_ssl.c hircluster_ssl.h hircluster.h dict.h
@@ -109,7 +110,7 @@ hiredis-cluster-example-tls: examples/src/example_tls.c
 examples: $(EXAMPLES)
 
 .c.o:
-	$(CC) -std=c99 -pedantic -c $(REAL_CFLAGS) $<
+	$(CC) -c $(REAL_CFLAGS) $<
 
 clean:
 	rm -rf $(DYLIBNAME) $(STLIBNAME) $(SSL_DYLIBNAME) $(SSL_STLIBNAME) $(PKGCONFNAME) $(SSL_PKGCONFNAME) examples/hiredis-cluster-example* *.o *.gcda *.gcno *.gcov

@@ -28,7 +28,9 @@ project(hiredis-cluster
   VERSION "${VERSION}"
   LANGUAGES C)
 
+# Use plain C99 (-std=c99) without extensions like GNU C (-std=gnu99)
 set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_EXTENSIONS OFF)
 
 # Build using a sanitizer
 if(USE_SANITIZER)
@@ -51,9 +53,6 @@ SET(hiredis_cluster_sources
 
 if(WIN32 OR MINGW)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
-    set(hiredis_cluster_sources
-        ${hiredis_cluster_sources}
-        hiredis_cluster.def)
 endif()
 
 add_library(hiredis_cluster
@@ -61,7 +60,8 @@ add_library(hiredis_cluster
   ${hiredis_cluster_sources})
 
 if(NOT MSVC)
-  target_compile_options(hiredis_cluster PRIVATE -Wall -Wextra -pedantic -Werror)
+  target_compile_options(hiredis_cluster PRIVATE -Wall -Wextra -pedantic -Werror
+    -Wstrict-prototypes -Wwrite-strings -Wno-missing-field-initializers)
 
   # Add extra defines when CMAKE_BUILD_TYPE is set to Debug
   set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -DHI_ASSERT_PANIC -DHI_HAVE_BACKTRACE")
@@ -70,15 +70,23 @@ endif()
 
 set_target_properties(hiredis_cluster
     PROPERTIES
+    WINDOWS_EXPORT_ALL_SYMBOLS TRUE
     VERSION "${HIREDIS_CLUSTER_SONAME}")
 
 if(DOWNLOAD_HIREDIS)
-  message("Downloading dependency 'hiredis'..")
+  if(${CMAKE_VERSION} VERSION_LESS "3.20")
+    message(FATAL_ERROR
+      "Downloading of the dependency 'hiredis' requires CMake >= v3.20.\n"
+      "Upgrade CMake or manually install 'hiredis' and use -DDOWNLOAD_HIREDIS=OFF")
+  endif()
+
+  set(HIREDIS_VERSION "1.3.0")
+  message("Downloading dependency: hiredis v${HIREDIS_VERSION}")
 
   include(FetchContent)
   FetchContent_Declare(hiredis
     GIT_REPOSITORY https://github.com/redis/hiredis
-    GIT_TAG        v1.0.0
+    GIT_TAG        "v${HIREDIS_VERSION}"
     SOURCE_DIR     "${CMAKE_CURRENT_BINARY_DIR}/_deps/hiredis"
   )
 
@@ -97,6 +105,7 @@ if(DOWNLOAD_HIREDIS)
   set(stub_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/pkg")
 
   file(WRITE "${stub_dir}/hiredis-config.cmake" "")
+  file(WRITE "${stub_dir}/hiredis-config-version.cmake" "set(PACKAGE_VERSION ${HIREDIS_VERSION})")
   set(hiredis_DIR ${stub_dir})
   # Set variables normally got from hiredis-config.cmake
   set(hiredis_LIBRARIES hiredis::hiredis)
@@ -111,7 +120,15 @@ else()
   message("Expecting to find dependencies in path..")
 endif()
 
-find_package(hiredis REQUIRED)
+find_package(hiredis QUIET)
+if(NOT hiredis_FOUND)
+  message("CMake package for 'hiredis' not found, searching for the library..")
+  find_library(HIREDIS_LIB hiredis REQUIRED)
+  find_path(HIREDIS_INCLUDES hiredis/hiredis.h)
+  add_library(hiredis::hiredis UNKNOWN IMPORTED GLOBAL)
+  set_target_properties(hiredis::hiredis PROPERTIES IMPORTED_LOCATION ${HIREDIS_LIB})
+  set_target_properties(hiredis::hiredis PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${HIREDIS_INCLUDES})
+endif()
 
 if(NOT TARGET hiredis::hiredis)
   # Add target to support older hiredis releases
@@ -130,7 +147,15 @@ else()
 endif()
 
 if(ENABLE_SSL)
-  find_package(hiredis_ssl REQUIRED)
+  find_package(hiredis_ssl QUIET)
+  if(NOT hiredis_ssl_FOUND)
+    message("CMake package for 'hiredis_ssl' not found, searching for the library..")
+    find_library(HIREDIS_SSL_LIB hiredis_ssl REQUIRED)
+    find_path(HIREDIS_SSL_INCLUDES hiredis/hiredis_ssl.h)
+    add_library(hiredis::hiredis_ssl UNKNOWN IMPORTED GLOBAL)
+    set_target_properties(hiredis::hiredis_ssl PROPERTIES IMPORTED_LOCATION ${HIREDIS_SSL_LIB})
+    set_target_properties(hiredis::hiredis_ssl PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${HIREDIS_SSL_INCLUDES})
+  endif()
 
   if(NOT TARGET hiredis::hiredis_ssl)
     # Add target to support older hiredis releases
@@ -140,7 +165,9 @@ if(ENABLE_SSL)
   add_library(hiredis_cluster_ssl
     SHARED hircluster_ssl.c)
   set_target_properties(hiredis_cluster_ssl
-    PROPERTIES VERSION "${HIREDIS_CLUSTER_SONAME}")
+    PROPERTIES
+    WINDOWS_EXPORT_ALL_SYMBOLS TRUE
+    VERSION "${HIREDIS_CLUSTER_SONAME}")
   target_link_libraries(hiredis_cluster_ssl
     PRIVATE hiredis_cluster
     PUBLIC hiredis::hiredis_ssl)
@@ -199,6 +226,8 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file(hiredis_cluster-config.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/hiredis_cluster-config.cmake
   INSTALL_DESTINATION ${CMAKE_CONF_INSTALL_DIR}
   PATH_VARS INCLUDE_INSTALL_DIR)
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/hiredis_cluster-config-version.cmake
+  COMPATIBILITY SameMinorVersion)
 
 install(EXPORT hiredis_cluster-targets
   FILE hiredis_cluster-targets.cmake
@@ -206,6 +235,7 @@ install(EXPORT hiredis_cluster-targets
   DESTINATION ${CMAKE_CONF_INSTALL_DIR})
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hiredis_cluster-config.cmake
+              ${CMAKE_CURRENT_BINARY_DIR}/hiredis_cluster-config-version.cmake
   DESTINATION ${CMAKE_CONF_INSTALL_DIR})
 
 # Install target for hiredis_cluster_ssl

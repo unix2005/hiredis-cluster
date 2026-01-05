@@ -1,3 +1,72 @@
+### 0.14.0 - Aug 21, 2024
+
+* Fix possible leak when failing to send a async cluster command (#234)
+* Don't initiate new connections during a client shutdown (async API) (#225)
+* Add redisClustervCommandToNode and redisClustervAppendCommandToNode to API (#231)
+
+### 0.13.0 - Mar 18, 2024
+
+* Add non-const connect callback (#205)
+* Invoke all callbacks during redisClusterAsyncDisconnect() (#204)
+* Better support for JSON files describing commands metadata (#202)
+* Fix a compilation warning in command.c relating to kpos shadowing (#201)
+
+### 0.12.0 - Feb 9, 2024
+
+* Update slotmap when slot is not served by any node (#192)
+* Prevent slotmap updates during redisClusterAsyncFree() (#195)
+* Fix builds when using CMake < v3.15 (#196)
+* Support adding custom commands at compile time (#200)
+* Fix the check for ":0@0" in CLUSTER NODES result (#199)
+
+### 0.11.0 - Sep 15, 2023
+
+* Add event callback for events like 'slotmap updated'.
+* Add connect callback for the sync API.
+* Add connect function in the async API for fully asynchronous startup.
+* Update the slotmap asynchronously in the async API.
+* Follow MOVED redirect and update slot mapping concurrently.
+* Update slotmap on error.
+  When connect failed, update slotmap instead of sending command to random node.
+  When command fails (timeout, etc.) schedule slotmap update for next command.
+* Update slotmap when redisClusterCommandToNode() fails.
+* Correct parsing of an IPv6 address in an ASK redirect.
+* Correct handling of XREAD and XREADGROUP.
+* Rename of some types and functions.
+  (Old names are still defined by default for backward compability.)
+* Update hiredis to v1.2.0 when the CMake build handles the download.
+* Build improvements.
+
+### 0.10.0 - Feb 02, 2023
+
+* More commands are supported.
+* New logic for finding the key of each command.
+* Build improvements.
+
+### 0.9.0 - Dec 22, 2022
+
+* Fixed a crash in the asynchronous API triggered by timed out commands.
+* Fixed a crash when using "CLUSTER NODES" on a non-ready cluster.
+* Fixed a crash when sending commands from a failure-reply callback.
+* Corrected and enabled connection timeout in the asynchronous API.
+* Corrected the handling of multiple ASK-redirect reply callbacks.
+* Updated hiredis to v1.1.0 when the CMake build handles the download.
+* Removed the unused cluster_slots array in the cluster context.
+* Updates to resolve build issues on Windows platforms.
+
+### 0.8.1 - Aug 31, 2022
+
+* Fixed crash and use-after-free in the asynchronous API.
+* Use identical warning flags in CMake and Makefile.
+* Corrected CROSSSLOT errors to not to be retried.
+
+### 0.8.0 - Jun 15, 2022
+
+* Basic Redis 7.0 support.
+* SSL/TLS handling in separate library.
+* Command timeout corrections.
+* Builds on Windows and macOS.
+
 ### 0.7.0 - Sep 22, 2021
 
 * Added support for stream commands in regular API.

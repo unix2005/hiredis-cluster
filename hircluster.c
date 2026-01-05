@@ -30,6 +30,7 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
+#define _XOPEN_SOURCE 600
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
@@ -53,18 +54,13 @@
 #define REDIS_ERROR_MOVED "MOVED"
 #define REDIS_ERROR_ASK "ASK"
 #define REDIS_ERROR_TRYAGAIN "TRYAGAIN"
-#define REDIS_ERROR_CROSSSLOT "CROSSSLOT"
 #define REDIS_ERROR_CLUSTERDOWN "CLUSTERDOWN"
 
 #define REDIS_STATUS_OK "OK"
 
 #define REDIS_COMMAND_CLUSTER_NODES "CLUSTER NODES"
 #define REDIS_COMMAND_CLUSTER_SLOTS "CLUSTER SLOTS"
-
 #define REDIS_COMMAND_ASKING "ASKING"
-#define REDIS_COMMAND_PING "PING"
-
-#define REDIS_PROTOCOL_ASKING "*1\r\n$6\r\nASKING\r\n"
 
 #define IP_PORT_SEPARATOR ':'
 
@@ -73,9 +69,13 @@
 #define CLUSTER_ADDRESS_SEPARATOR ","
 
 #define CLUSTER_DEFAULT_MAX_RETRY_COUNT 5
+#define NO_RETRY -1
 
 #define CRLF "\x0d\x0a"
 #define CRLF_LEN (sizeof("\x0d\x0a") - 1)
+
+#define SLOTMAP_UPDATE_THROTTLE_USEC 1000000
+#define SLOTMAP_UPDATE_ONGOING INT64_MAX
 
 typedef struct cluster_async_data {
     redisClusterAsyncContext *acc;
@@ -90,20 +90,18 @@ typedef enum CLUSTER_ERR_TYPE {
     CLUSTER_ERR_MOVED,
     CLUSTER_ERR_ASK,
     CLUSTER_ERR_TRYAGAIN,
-    CLUSTER_ERR_CROSSSLOT,
     CLUSTER_ERR_CLUSTERDOWN,
     CLUSTER_ERR_SENTINEL
 } CLUSTER_ERR_TYPE;
 
-static void cluster_node_deinit(cluster_node *node);
+static void freeRedisClusterNode(redisClusterNode *node);
 static void cluster_slot_destroy(cluster_slot *slot);
 static void cluster_open_slot_destroy(copen_slot *oslot);
+static int updateNodesAndSlotmap(redisClusterContext *cc, dict *nodes);
+static int updateSlotMapAsync(redisClusterAsyncContext *acc,
+                              redisAsyncContext *ac);
 
-void listClusterNodeDestructor(void *val) {
-    cluster_node_deinit(val);
-
-    hi_free(val);
-}
+void listClusterNodeDestructor(void *val) { freeRedisClusterNode(val); }
 
 void listClusterSlotDestructor(void *val) { cluster_slot_destroy(val); }
 
@@ -130,15 +128,12 @@ void dictSdsDestructor(void *privdata, void *val) {
 
 void dictClusterNodeDestructor(void *privdata, void *val) {
     DICT_NOTUSED(privdata);
-
-    cluster_node_deinit(val);
-
-    hi_free(val);
+    freeRedisClusterNode(val);
 }
 
 /* Cluster node hash table
- * maps node address (1.2.3.4:6379) to cluster_node
- * Has ownership of cluster_node memory
+ * maps node address (1.2.3.4:6379) to a redisClusterNode
+ * Has ownership of redisClusterNode memory
  */
 dictType clusterNodesDictType = {
     dictSdsHash,              /* hash function */
@@ -150,8 +145,8 @@ dictType clusterNodesDictType = {
 };
 
 /* Referenced cluster node hash table
- * maps node id (437c719f5.....) to cluster_node
- * No ownership of cluster_node memory
+ * maps node id (437c719f5.....) to a redisClusterNode
+ * No ownership of redisClusterNode memory
  */
 dictType clusterNodesRefDictType = {
     dictSdsHash,       /* hash function */
@@ -165,28 +160,6 @@ dictType clusterNodesRefDictType = {
 void listCommandFree(void *command) {
     struct cmd *cmd = command;
     command_destroy(cmd);
-}
-
-/* Helper function for the redisClusterCommand* family of functions.
- *
- * Write a formatted command to the output buffer. If the given context is
- * blocking, immediately read the reply into the "reply" pointer. When the
- * context is non-blocking, the "reply" pointer will not be used and the
- * command is simply appended to the write buffer.
- *
- * Returns the reply when a reply was succesfully retrieved. Returns NULL
- * otherwise. When NULL is returned in a blocking context, the error field
- * in the context will be set.
- */
-static void *__redisBlockForReply(redisContext *c) {
-    void *reply;
-
-    if (c->flags & REDIS_BLOCK) {
-        if (redisGetReply(c, &reply) != REDIS_OK)
-            return NULL;
-        return reply;
-    }
-    return NULL;
 }
 
 /* -----------------------------------------------------------------------------
@@ -253,24 +226,20 @@ static int cluster_reply_error_type(redisReply *reply) {
 
     if (reply->type == REDIS_REPLY_ERROR) {
         if ((int)strlen(REDIS_ERROR_MOVED) < reply->len &&
-            strncmp(reply->str, REDIS_ERROR_MOVED, strlen(REDIS_ERROR_MOVED)) ==
+            memcmp(reply->str, REDIS_ERROR_MOVED, strlen(REDIS_ERROR_MOVED)) ==
                 0) {
             return CLUSTER_ERR_MOVED;
         } else if ((int)strlen(REDIS_ERROR_ASK) < reply->len &&
-                   strncmp(reply->str, REDIS_ERROR_ASK,
-                           strlen(REDIS_ERROR_ASK)) == 0) {
+                   memcmp(reply->str, REDIS_ERROR_ASK,
+                          strlen(REDIS_ERROR_ASK)) == 0) {
             return CLUSTER_ERR_ASK;
         } else if ((int)strlen(REDIS_ERROR_TRYAGAIN) < reply->len &&
-                   strncmp(reply->str, REDIS_ERROR_TRYAGAIN,
-                           strlen(REDIS_ERROR_TRYAGAIN)) == 0) {
+                   memcmp(reply->str, REDIS_ERROR_TRYAGAIN,
+                          strlen(REDIS_ERROR_TRYAGAIN)) == 0) {
             return CLUSTER_ERR_TRYAGAIN;
-        } else if ((int)strlen(REDIS_ERROR_CROSSSLOT) < reply->len &&
-                   strncmp(reply->str, REDIS_ERROR_CROSSSLOT,
-                           strlen(REDIS_ERROR_CROSSSLOT)) == 0) {
-            return CLUSTER_ERR_CROSSSLOT;
         } else if ((int)strlen(REDIS_ERROR_CLUSTERDOWN) < reply->len &&
-                   strncmp(reply->str, REDIS_ERROR_CLUSTERDOWN,
-                           strlen(REDIS_ERROR_CLUSTERDOWN)) == 0) {
+                   memcmp(reply->str, REDIS_ERROR_CLUSTERDOWN,
+                          strlen(REDIS_ERROR_CLUSTERDOWN)) == 0) {
             return CLUSTER_ERR_CLUSTERDOWN;
         } else {
             return CLUSTER_ERR_SENTINEL;
@@ -280,14 +249,14 @@ static int cluster_reply_error_type(redisReply *reply) {
     return CLUSTER_NOT_ERR;
 }
 
-static cluster_node *cluster_node_create(void) {
+/* Create and initiate the cluster node structure */
+static redisClusterNode *createRedisClusterNode(void) {
     /* use calloc to guarantee all fields are zeroed */
-    return hi_calloc(1, sizeof(cluster_node));
+    return hi_calloc(1, sizeof(redisClusterNode));
 }
 
-static void cluster_node_deinit(cluster_node *node) {
-    copen_slot **oslot;
-
+/* Cleanup the cluster node structure */
+static void freeRedisClusterNode(redisClusterNode *node) {
     if (node == NULL) {
         return;
     }
@@ -295,46 +264,41 @@ static void cluster_node_deinit(cluster_node *node) {
     sdsfree(node->name);
     sdsfree(node->addr);
     sdsfree(node->host);
-    node->port = 0;
-    node->role = REDIS_ROLE_NULL;
-
     redisFree(node->con);
-    node->con = NULL;
 
     if (node->acon != NULL) {
+        /* Detach this cluster node from the async context. This makes sure
+         * that redisAsyncFree() wont attempt to update the pointer via its
+         * dataCleanup and unlinkAsyncContextAndNode() */
+        node->acon->data = NULL;
         redisAsyncFree(node->acon);
     }
-
     if (node->slots != NULL) {
         listRelease(node->slots);
     }
-
     if (node->slaves != NULL) {
         listRelease(node->slaves);
     }
 
+    copen_slot **oslot;
     if (node->migrating) {
         while (hiarray_n(node->migrating)) {
             oslot = hiarray_pop(node->migrating);
             cluster_open_slot_destroy(*oslot);
         }
-
         hiarray_destroy(node->migrating);
-        node->migrating = NULL;
     }
-
     if (node->importing) {
         while (hiarray_n(node->importing)) {
             oslot = hiarray_pop(node->importing);
             cluster_open_slot_destroy(*oslot);
         }
-
         hiarray_destroy(node->importing);
-        node->importing = NULL;
     }
+    hi_free(node);
 }
 
-static cluster_slot *cluster_slot_create(cluster_node *node) {
+static cluster_slot *cluster_slot_create(redisClusterNode *node) {
     cluster_slot *slot;
 
     slot = hi_calloc(1, sizeof(*slot));
@@ -364,7 +328,7 @@ static cluster_slot *cluster_slot_create(cluster_node *node) {
     return slot;
 }
 
-static int cluster_slot_ref_node(cluster_slot *slot, cluster_node *node) {
+static int cluster_slot_ref_node(cluster_slot *slot, redisClusterNode *node) {
     if (slot == NULL || node == NULL) {
         return REDIS_ERR;
     }
@@ -400,7 +364,7 @@ static void cluster_slot_destroy(cluster_slot *slot) {
 
 static copen_slot *cluster_open_slot_create(uint32_t slot_num, int migrate,
                                             sds remote_name,
-                                            cluster_node *node) {
+                                            redisClusterNode *node) {
     copen_slot *oslot;
 
     oslot = hi_calloc(1, sizeof(*oslot));
@@ -472,37 +436,10 @@ error:
 /**
  * Return a new node with the "cluster slots" command reply.
  */
-static cluster_node *node_get_with_slots(redisClusterContext *cc,
-                                         redisReply *host_elem,
-                                         redisReply *port_elem, uint8_t role) {
-    cluster_node *node = NULL;
-
-    if (host_elem == NULL || port_elem == NULL) {
-        return NULL;
-    }
-
-    if (host_elem->type != REDIS_REPLY_STRING || host_elem->len <= 0) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "Command(cluster slots) reply error: "
-                               "node ip is not string.");
-        goto error;
-    }
-
-    if (port_elem->type != REDIS_REPLY_INTEGER || port_elem->integer <= 0) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "Command(cluster slots) reply error: "
-                               "node port is not integer.");
-        goto error;
-    }
-
-    if (!hi_valid_port((int)port_elem->integer)) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "Command(cluster slots) reply error: "
-                               "node port is not valid.");
-        goto error;
-    }
-
-    node = cluster_node_create();
+static redisClusterNode *node_get_with_slots(redisClusterContext *cc,
+                                             char *host, int port,
+                                             uint8_t role) {
+    redisClusterNode *node = createRedisClusterNode();
     if (node == NULL) {
         goto oom;
     }
@@ -516,29 +453,26 @@ static cluster_node *node_get_with_slots(redisClusterContext *cc,
         node->slots->free = listClusterSlotDestructor;
     }
 
-    node->addr = sdsnewlen(host_elem->str, host_elem->len);
+    node->addr = sdsnew(host);
     if (node->addr == NULL) {
         goto oom;
     }
-    node->addr = sdscatfmt(node->addr, ":%i", port_elem->integer);
+    node->addr = sdscatfmt(node->addr, ":%i", port);
     if (node->addr == NULL) {
         goto oom;
     }
-    node->host = sdsnewlen(host_elem->str, host_elem->len);
+    node->host = sdsnew(host);
     if (node->host == NULL) {
         goto oom;
     }
     node->name = NULL;
-    node->port = (int)port_elem->integer;
+    node->port = port;
     node->role = role;
 
     return node;
 
 oom:
     __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
-    // passthrough
-
-error:
     if (node != NULL) {
         sdsfree(node->addr);
         sdsfree(node->host);
@@ -550,36 +484,41 @@ error:
 /**
  * Return a new node with the "cluster nodes" command reply.
  */
-static cluster_node *node_get_with_nodes(redisClusterContext *cc,
-                                         sds *node_infos, int info_count,
-                                         uint8_t role) {
+static redisClusterNode *node_get_with_nodes(redisClusterContext *cc,
+                                             redisContext *c, sds *node_infos,
+                                             int info_count, uint8_t role) {
     char *p = NULL;
-    char *port = NULL;
-    cluster_node *node = NULL;
+    redisClusterNode *node = NULL;
 
     if (info_count < 8) {
         return NULL;
     }
 
-    node = cluster_node_create();
+    node = createRedisClusterNode();
     if (node == NULL) {
         goto oom;
     }
 
+    node->role = role;
     if (role == REDIS_ROLE_MASTER) {
         node->slots = listCreate();
         if (node->slots == NULL) {
             goto oom;
         }
-
         node->slots->free = listClusterSlotDestructor;
     }
 
+    /* Handle field <id> */
     node->name = node_infos[0];
-    node->addr = node_infos[1];
-    node->role = role;
+    node_infos[0] = NULL; /* Ownership moved */
 
-    // Get host part
+    /* Handle field <ip:port@cport...>
+     * Remove @cport... since addr is used as a dict key which should be <ip>:<port> */
+    if ((p = strchr(node_infos[1], PORT_CPORT_SEPARATOR)) != NULL) {
+        sdsrange(node_infos[1], 0, p - node_infos[1] - 1 /* skip @ */);
+    }
+
+    /* Find the port separator. */
     if ((p = strrchr(node_infos[1], IP_PORT_SEPARATOR)) == NULL) {
         __redisClusterSetError(
             cc, REDIS_ERR_OTHER,
@@ -587,25 +526,41 @@ static cluster_node *node_get_with_nodes(redisClusterContext *cc,
         goto error;
     }
 
-    node->host = sdsnewlen(node_infos[1], p - node_infos[1]);
-    if (node->host == NULL) {
-        goto oom;
+    /* Get the port (skip the found port separator). */
+    int port = hi_atoi(p + 1, strlen(p + 1));
+    if (port < 1 || port > UINT16_MAX) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER, "Invalid port");
+        goto error;
     }
-    p++; // remove found separator character
+    node->port = port;
 
-    // Strip away cport if given by redis
-    size_t port_len;
-    if ((port = strchr(p, PORT_CPORT_SEPARATOR)) == NULL) {
-        port_len = strlen(p);
+    /* Check that we received an ip/host address, i.e. the field does not
+     * start with the found port separator. */
+    if (node_infos[1] != p) {
+        node->addr = node_infos[1];
+        node_infos[1] = NULL; /* Ownership moved */
+
+        node->host = sdsnewlen(node->addr, p - node->addr);
+        if (node->host == NULL) {
+            goto oom;
+        }
     } else {
-        port_len = port - p;
+        /* We received an ip/host that is an empty string. According to the docs
+         * we can treat this as it means the same address we sent this command to. */
+        node->host = sdsnew(c->tcp.host);
+        if (node->host == NULL) {
+            goto oom;
+        }
+        /* Create a new addr field using correct host:port */
+        node->addr = sdsnew(node->host);
+        if (node->addr == NULL) {
+            goto oom;
+        }
+        node->addr = sdscatfmt(node->addr, ":%i", node->port);
+        if (node->addr == NULL) {
+            goto oom;
+        }
     }
-    node->port = hi_atoi(p, port_len);
-
-    // Ownership moved to node
-    node_infos[0] = NULL;
-    node_infos[1] = NULL;
-
     return node;
 
 oom:
@@ -613,19 +568,13 @@ oom:
     // passthrough
 
 error:
-    if (node) {
-        if (node->slots) {
-            listRelease(node->slots);
-        }
-        sdsfree(node->host);
-        hi_free(node);
-    }
+    freeRedisClusterNode(node);
     return NULL;
 }
 
 static void cluster_nodes_swap_ctx(dict *nodes_f, dict *nodes_t) {
     dictEntry *de_f, *de_t;
-    cluster_node *node_f, *node_t;
+    redisClusterNode *node_f, *node_t;
     redisContext *c;
     redisAsyncContext *ac;
 
@@ -666,19 +615,13 @@ static void cluster_nodes_swap_ctx(dict *nodes_f, dict *nodes_t) {
     }
 }
 
-static int cluster_slot_start_cmp(const void *t1, const void *t2) {
-    const cluster_slot *const *s1 = t1, *const *s2 = t2;
-
-    return (*s1)->start > (*s2)->start ? 1 : -1;
-}
-
 static int cluster_master_slave_mapping_with_name(redisClusterContext *cc,
                                                   dict **nodes,
-                                                  cluster_node *node,
+                                                  redisClusterNode *node,
                                                   sds master_name) {
     int ret;
     dictEntry *di;
-    cluster_node *node_old;
+    redisClusterNode *node_old;
     listNode *lnode;
 
     if (node == NULL || master_name == NULL) {
@@ -773,8 +716,8 @@ oom:
 /**
  * Parse the "cluster slots" command reply to nodes dict.
  */
-dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
-                          int flags) {
+static dict *parse_cluster_slots(redisClusterContext *cc, redisContext *c,
+                                 redisReply *reply) {
     int ret;
     cluster_slot *slot = NULL;
     dict *nodes = NULL;
@@ -783,7 +726,7 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
     redisReply *elem_slots_begin, *elem_slots_end;
     redisReply *elem_nodes;
     redisReply *elem_ip, *elem_port;
-    cluster_node *master = NULL, *slave;
+    redisClusterNode *master = NULL, *slave;
     uint32_t i, idx;
 
     if (reply == NULL) {
@@ -850,7 +793,7 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
             } else {
                 elem_nodes = elem_slots->element[idx];
                 if (elem_nodes->type != REDIS_REPLY_ARRAY ||
-                    elem_nodes->elements != 3) {
+                    elem_nodes->elements < 2) {
                     __redisClusterSetError(
                         cc, REDIS_ERR_OTHER,
                         "Command(cluster slots) reply error: "
@@ -861,23 +804,38 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
                 elem_ip = elem_nodes->element[0];
                 elem_port = elem_nodes->element[1];
 
+                /* Validate ip and port elements. Accept a NULL value ip (NIL type)
+                 * since we will handle the unknown endpoint special. */
                 if (elem_ip == NULL || elem_port == NULL ||
-                    elem_ip->type != REDIS_REPLY_STRING ||
-                    elem_port->type != REDIS_REPLY_INTEGER) {
+                    (elem_ip->type != REDIS_REPLY_STRING &&
+                     elem_ip->type != REDIS_REPLY_NIL) ||
+                    elem_port->type != REDIS_REPLY_INTEGER ||
+                    !hi_valid_port((int)elem_port->integer)) {
                     __redisClusterSetError(
                         cc, REDIS_ERR_OTHER,
                         "Command(cluster slots) reply error: "
-                        "master ip or port is not correct.");
+                        "node ip or port is not correct.");
                     goto error;
                 }
 
+                /* Get the received ip/host. According to the docs an unknown
+                 * endpoint or an empty string can be treated as it means
+                 * the same address as we sent this command to.
+                 * An unknown endpoint has the type REDIS_REPLY_NIL and its
+                 * length is initiated to zero. */
+                char *host = (elem_ip->len > 0) ? elem_ip->str : c->tcp.host;
+                if (host == NULL) {
+                    goto oom;
+                }
+                int port = elem_port->integer;
+
                 // this is master.
                 if (idx == 2) {
-                    sds address = sdsnewlen(elem_ip->str, elem_ip->len);
+                    sds address = sdsnew(host);
                     if (address == NULL) {
                         goto oom;
                     }
-                    address = sdscatfmt(address, ":%i", elem_port->integer);
+                    address = sdscatfmt(address, ":%i", port);
                     if (address == NULL) {
                         goto oom;
                     }
@@ -897,24 +855,22 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
                         break;
                     }
 
-                    master = node_get_with_slots(cc, elem_ip, elem_port,
-                                                 REDIS_ROLE_MASTER);
+                    master =
+                        node_get_with_slots(cc, host, port, REDIS_ROLE_MASTER);
                     if (master == NULL) {
                         goto error;
                     }
 
                     sds key = sdsnewlen(master->addr, sdslen(master->addr));
                     if (key == NULL) {
-                        cluster_node_deinit(master);
-                        hi_free(master);
+                        freeRedisClusterNode(master);
                         goto oom;
                     }
 
                     ret = dictAdd(nodes, key, master);
                     if (ret != DICT_OK) {
                         sdsfree(key);
-                        cluster_node_deinit(master);
-                        hi_free(master);
+                        freeRedisClusterNode(master);
                         goto oom;
                     }
 
@@ -924,9 +880,9 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
                     }
 
                     slot = NULL;
-                } else if (flags & HIRCLUSTER_FLAG_ADD_SLAVE) {
-                    slave = node_get_with_slots(cc, elem_ip, elem_port,
-                                                REDIS_ROLE_SLAVE);
+                } else if (cc->flags & HIRCLUSTER_FLAG_ADD_SLAVE) {
+                    slave =
+                        node_get_with_slots(cc, host, port, REDIS_ROLE_SLAVE);
                     if (slave == NULL) {
                         goto error;
                     }
@@ -934,8 +890,7 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
                     if (master->slaves == NULL) {
                         master->slaves = listCreate();
                         if (master->slaves == NULL) {
-                            cluster_node_deinit(slave);
-                            hi_free(slave);
+                            freeRedisClusterNode(slave);
                             goto oom;
                         }
 
@@ -943,8 +898,7 @@ dict *parse_cluster_slots(redisClusterContext *cc, redisReply *reply,
                     }
 
                     if (listAddNodeTail(master->slaves, slave) == NULL) {
-                        cluster_node_deinit(slave);
-                        hi_free(slave);
+                        freeRedisClusterNode(slave);
                         goto oom;
                     }
                 }
@@ -971,17 +925,17 @@ error:
 /**
  * Parse the "cluster nodes" command reply to nodes dict.
  */
-dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
-                          int flags) {
+static dict *parse_cluster_nodes(redisClusterContext *cc, redisContext *c,
+                                 redisReply *reply) {
     int ret;
     dict *nodes = NULL;
     dict *nodes_name = NULL;
-    cluster_node *master, *slave;
+    redisClusterNode *master, *slave;
     cluster_slot *slot;
     char *pos, *start, *end, *line_start, *line_end;
     char *role;
     int role_len;
-    int slot_start, slot_end;
+    int slot_start, slot_end, slot_ranges_found = 0;
     sds *part = NULL, *slot_start_end = NULL;
     int count_part = 0, count_slot_start_end = 0;
     int k;
@@ -992,8 +946,8 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
         goto oom;
     }
 
-    start = str;
-    end = start + str_len;
+    start = reply->str;
+    end = start + reply->len;
 
     line_start = start;
 
@@ -1013,8 +967,8 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
                 goto error;
             }
 
-            // the address string is ":0", skip this node.
-            if (sdslen(part[1]) == 2 && strcmp(part[1], ":0") == 0) {
+            // if the address string starts with ":0", skip this node.
+            if (sdslen(part[1]) >= 2 && memcmp(part[1], ":0", 2) == 0) {
                 sdsfreesplitres(part, count_part);
                 count_part = 0;
                 part = NULL;
@@ -1036,7 +990,7 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
 
             // add master node
             if (role_len >= 6 && memcmp(role, "master", 6) == 0) {
-                master = node_get_with_nodes(cc, part, count_part,
+                master = node_get_with_nodes(cc, c, part, count_part,
                                              REDIS_ROLE_MASTER);
                 if (master == NULL) {
                     goto error;
@@ -1044,8 +998,7 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
 
                 sds key = sdsnewlen(master->addr, sdslen(master->addr));
                 if (key == NULL) {
-                    cluster_node_deinit(master);
-                    hi_free(master);
+                    freeRedisClusterNode(master);
                     goto oom;
                 }
 
@@ -1056,17 +1009,15 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
                         cc, REDIS_ERR_OTHER,
                         "The address already exists in the nodes");
                     sdsfree(key);
-                    cluster_node_deinit(master);
-                    hi_free(master);
+                    freeRedisClusterNode(master);
                     goto error;
                 }
 
-                if (flags & HIRCLUSTER_FLAG_ADD_SLAVE) {
+                if (cc->flags & HIRCLUSTER_FLAG_ADD_SLAVE) {
                     ret = cluster_master_slave_mapping_with_name(
                         cc, &nodes_name, master, master->name);
                     if (ret != REDIS_OK) {
-                        cluster_node_deinit(master);
-                        hi_free(master);
+                        freeRedisClusterNode(master);
                         goto error;
                     }
                 }
@@ -1091,7 +1042,7 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
                         ;
                     } else {
                         // add open slot for master
-                        if (flags & HIRCLUSTER_FLAG_ADD_OPENSLOT &&
+                        if (cc->flags & HIRCLUSTER_FLAG_ADD_OPENSLOT &&
                             count_slot_start_end == 3 &&
                             sdslen(slot_start_end[0]) > 1 &&
                             sdslen(slot_start_end[1]) == 1 &&
@@ -1177,6 +1128,7 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
                         slot_end >= REDIS_CLUSTER_SLOTS) {
                         continue;
                     }
+                    slot_ranges_found += 1;
 
                     slot = cluster_slot_create(master);
                     if (slot == NULL) {
@@ -1189,10 +1141,10 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
 
             }
             // add slave node
-            else if ((flags & HIRCLUSTER_FLAG_ADD_SLAVE) &&
+            else if ((cc->flags & HIRCLUSTER_FLAG_ADD_SLAVE) &&
                      (role_len >= 5 && memcmp(role, "slave", 5) == 0)) {
-                slave =
-                    node_get_with_nodes(cc, part, count_part, REDIS_ROLE_SLAVE);
+                slave = node_get_with_nodes(cc, c, part, count_part,
+                                            REDIS_ROLE_SLAVE);
                 if (slave == NULL) {
                     goto error;
                 }
@@ -1200,8 +1152,7 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
                 ret = cluster_master_slave_mapping_with_name(cc, &nodes_name,
                                                              slave, part[3]);
                 if (ret != REDIS_OK) {
-                    cluster_node_deinit(slave);
-                    hi_free(slave);
+                    freeRedisClusterNode(slave);
                     goto error;
                 }
             }
@@ -1214,6 +1165,11 @@ dict *parse_cluster_nodes(redisClusterContext *cc, char *str, int str_len,
             line_start = start;
             pos = start;
         }
+    }
+
+    if (slot_ranges_found == 0) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER, "No slot information");
+        goto error;
     }
 
     if (nodes_name != NULL) {
@@ -1238,21 +1194,107 @@ error:
     return NULL;
 }
 
+/* Sends CLUSTER SLOTS or CLUSTER NODES to the node with context c. */
+static int clusterUpdateRouteSendCommand(redisClusterContext *cc,
+                                         redisContext *c) {
+    const char *cmd = (cc->flags & HIRCLUSTER_FLAG_ROUTE_USE_SLOTS ?
+                           REDIS_COMMAND_CLUSTER_SLOTS :
+                           REDIS_COMMAND_CLUSTER_NODES);
+    if (redisAppendCommand(c, cmd) != REDIS_OK) {
+        const char *msg = (cc->flags & HIRCLUSTER_FLAG_ROUTE_USE_SLOTS ?
+                               "Command (cluster slots) send error." :
+                               "Command (cluster nodes) send error.");
+        __redisClusterSetError(cc, c->err, msg);
+        return REDIS_ERR;
+    }
+    /* Flush buffer to socket. */
+    if (redisBufferWrite(c, NULL) == REDIS_ERR)
+        return REDIS_ERR;
+
+    return REDIS_OK;
+}
+
+/* Receives and handles a CLUSTER SLOTS reply from node with context c. */
+static int handleClusterSlotsReply(redisClusterContext *cc, redisContext *c) {
+    redisReply *reply = NULL;
+    int result = redisGetReply(c, (void **)&reply);
+    if (result != REDIS_OK) {
+        if (c->err == REDIS_ERR_TIMEOUT) {
+            __redisClusterSetError(
+                cc, c->err,
+                "Command (cluster slots) reply error (socket timeout)");
+        } else {
+            __redisClusterSetError(
+                cc, REDIS_ERR_OTHER,
+                "Command (cluster slots) reply error (NULL).");
+        }
+        return REDIS_ERR;
+    } else if (reply->type != REDIS_REPLY_ARRAY) {
+        if (reply->type == REDIS_REPLY_ERROR) {
+            __redisClusterSetError(cc, REDIS_ERR_OTHER, reply->str);
+        } else {
+            __redisClusterSetError(
+                cc, REDIS_ERR_OTHER,
+                "Command (cluster slots) reply error: type is not array.");
+        }
+        freeReplyObject(reply);
+        return REDIS_ERR;
+    }
+
+    dict *nodes = parse_cluster_slots(cc, c, reply);
+    freeReplyObject(reply);
+    return updateNodesAndSlotmap(cc, nodes);
+}
+
+/* Receives and handles a CLUSTER NODES reply from node with context c. */
+static int handleClusterNodesReply(redisClusterContext *cc, redisContext *c) {
+    redisReply *reply = NULL;
+    int result = redisGetReply(c, (void **)&reply);
+    if (result != REDIS_OK) {
+        if (c->err == REDIS_ERR_TIMEOUT) {
+            __redisClusterSetError(cc, c->err,
+                                   "Command (cluster nodes) reply error "
+                                   "(socket timeout)");
+        } else {
+            __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                                   "Command (cluster nodes) reply error "
+                                   "(NULL).");
+        }
+        return REDIS_ERR;
+    } else if (reply->type != REDIS_REPLY_STRING) {
+        if (reply->type == REDIS_REPLY_ERROR) {
+            __redisClusterSetError(cc, REDIS_ERR_OTHER, reply->str);
+        } else {
+            __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                                   "Command(cluster nodes) reply error: "
+                                   "type is not string.");
+        }
+        freeReplyObject(reply);
+        return REDIS_ERR;
+    }
+
+    dict *nodes = parse_cluster_nodes(cc, c, reply);
+    freeReplyObject(reply);
+    return updateNodesAndSlotmap(cc, nodes);
+}
+
+/* Receives and handles a CLUSTER SLOTS or CLUSTER NODES reply from node with
+ * context c. */
+static int clusterUpdateRouteHandleReply(redisClusterContext *cc,
+                                         redisContext *c) {
+    if (cc->flags & HIRCLUSTER_FLAG_ROUTE_USE_SLOTS) {
+        return handleClusterSlotsReply(cc, c);
+    } else {
+        return handleClusterNodesReply(cc, c);
+    }
+}
+
 /**
  * Update route with the "cluster nodes" or "cluster slots" command reply.
  */
 static int cluster_update_route_by_addr(redisClusterContext *cc, const char *ip,
                                         int port) {
     redisContext *c = NULL;
-    redisReply *reply = NULL;
-    dict *nodes = NULL;
-    struct hiarray *slots = NULL;
-    cluster_node *master;
-    cluster_slot *slot, **slot_elem;
-    dictEntry *den;
-    listNode *lnode;
-    cluster_node **table = NULL;
-    uint32_t j, k;
 
     if (cc == NULL) {
         return REDIS_ERR;
@@ -1263,22 +1305,24 @@ static int cluster_update_route_by_addr(redisClusterContext *cc, const char *ip,
         goto error;
     }
 
-    if (cc->connect_timeout) {
-        c = redisConnectWithTimeout(ip, port, *cc->connect_timeout);
-    } else {
-        c = redisConnect(ip, port);
+    redisOptions options = {0};
+    REDIS_OPTIONS_SET_TCP(&options, ip, port);
+    options.connect_timeout = cc->connect_timeout;
+    options.command_timeout = cc->command_timeout;
+
+    c = redisConnectWithOptions(&options);
+    if (c == NULL) {
+        __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
+        return REDIS_ERR;
     }
 
-    if (c == NULL) {
-        goto oom;
+    if (cc->on_connect) {
+        cc->on_connect(c, c->err ? REDIS_ERR : REDIS_OK);
     }
+
     if (c->err) {
         __redisClusterSetError(cc, c->err, c->errstr);
         goto error;
-    }
-
-    if (cc->command_timeout) {
-        redisSetTimeout(c, *cc->command_timeout);
     }
 
     if (cc->ssl && cc->ssl_init_fn(c, cc->ssl) != REDIS_OK) {
@@ -1290,79 +1334,42 @@ static int cluster_update_route_by_addr(redisClusterContext *cc, const char *ip,
         goto error;
     }
 
-    if (cc->flags & HIRCLUSTER_FLAG_ROUTE_USE_SLOTS) {
-        reply = redisCommand(c, REDIS_COMMAND_CLUSTER_SLOTS);
-        if (reply == NULL) {
-            if (c->err == REDIS_ERR_TIMEOUT) {
-                __redisClusterSetError(
-                    cc, c->err,
-                    "Command(cluster slots) reply error(socket timeout)");
-            } else {
-                __redisClusterSetError(
-                    cc, REDIS_ERR_OTHER,
-                    "Command(cluster slots) reply error(NULL).");
-            }
-            goto error;
-        } else if (reply->type != REDIS_REPLY_ARRAY) {
-            if (reply->type == REDIS_REPLY_ERROR) {
-                __redisClusterSetError(cc, REDIS_ERR_OTHER, reply->str);
-            } else {
-                __redisClusterSetError(
-                    cc, REDIS_ERR_OTHER,
-                    "Command(cluster slots) reply error: type is not array.");
-            }
-
-            goto error;
-        }
-
-        nodes = parse_cluster_slots(cc, reply, cc->flags);
-    } else {
-        reply = redisCommand(c, REDIS_COMMAND_CLUSTER_NODES);
-        if (reply == NULL) {
-            if (c->err == REDIS_ERR_TIMEOUT) {
-                __redisClusterSetError(
-                    cc, c->err,
-                    "Command(cluster nodes) reply error(socket timeout)");
-            } else {
-                __redisClusterSetError(
-                    cc, REDIS_ERR_OTHER,
-                    "Command(cluster nodes) reply error(NULL).");
-            }
-            goto error;
-        } else if (reply->type != REDIS_REPLY_STRING) {
-            if (reply->type == REDIS_REPLY_ERROR) {
-                __redisClusterSetError(cc, REDIS_ERR_OTHER, reply->str);
-            } else {
-                __redisClusterSetError(
-                    cc, REDIS_ERR_OTHER,
-                    "Command(cluster nodes) reply error: type is not string.");
-            }
-
-            goto error;
-        }
-
-        nodes = parse_cluster_nodes(cc, reply->str, reply->len, cc->flags);
-    }
-
-    if (nodes == NULL) {
+    if (clusterUpdateRouteSendCommand(cc, c) != REDIS_OK) {
         goto error;
     }
 
-    table = hi_calloc(REDIS_CLUSTER_SLOTS, sizeof(cluster_node *));
-    if (table == NULL) {
-        goto oom;
+    if (clusterUpdateRouteHandleReply(cc, c) != REDIS_OK) {
+        goto error;
     }
 
-    slots = hiarray_create(dictSize(nodes), sizeof(cluster_slot *));
-    if (slots == NULL) {
+    redisFree(c);
+    return REDIS_OK;
+
+error:
+    redisFree(c);
+    return REDIS_ERR;
+}
+
+/* Update known cluster nodes with a new collection of redisClusterNodes.
+ * Will also update the slot-to-node lookup table for the new nodes. */
+static int updateNodesAndSlotmap(redisClusterContext *cc, dict *nodes) {
+    if (nodes == NULL) {
+        return REDIS_ERR;
+    }
+
+    /* Create a slot to redisClusterNode lookup table */
+    redisClusterNode **table;
+    table = hi_calloc(REDIS_CLUSTER_SLOTS, sizeof(redisClusterNode *));
+    if (table == NULL) {
         goto oom;
     }
 
     dictIterator di;
     dictInitIterator(&di, nodes);
 
-    while ((den = dictNext(&di))) {
-        master = dictGetEntryVal(den);
+    dictEntry *de;
+    while ((de = dictNext(&di))) {
+        redisClusterNode *master = dictGetEntryVal(de);
         if (master->role != REDIS_ROLE_MASTER) {
             __redisClusterSetError(cc, REDIS_ERR_OTHER,
                                    "Node role must be master");
@@ -1376,50 +1383,28 @@ static int cluster_update_route_by_addr(redisClusterContext *cc, const char *ip,
         listIter li;
         listRewind(master->slots, &li);
 
-        while ((lnode = listNext(&li))) {
-            slot = listNodeValue(lnode);
+        listNode *ln;
+        while ((ln = listNext(&li))) {
+            cluster_slot *slot = listNodeValue(ln);
             if (slot->start > slot->end || slot->end >= REDIS_CLUSTER_SLOTS) {
                 __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                                       "Slot region for node is error");
+                                       "Slot region for node is invalid");
                 goto error;
             }
-
-            slot_elem = hiarray_push(slots);
-            if (slot_elem == NULL) {
-                goto oom;
+            for (uint32_t i = slot->start; i <= slot->end; i++) {
+                if (table[i] != NULL) {
+                    __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                                           "Different node holds same slot");
+                    goto error;
+                }
+                table[i] = master;
             }
-            *slot_elem = slot;
         }
     }
 
-    hiarray_sort(slots, cluster_slot_start_cmp);
-    for (j = 0; j < hiarray_n(slots); j++) {
-        slot_elem = hiarray_get(slots, j);
-
-        for (k = (*slot_elem)->start; k <= (*slot_elem)->end; k++) {
-            if (table[k] != NULL) {
-                __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                                       "Different node holds same slot");
-                goto error;
-            }
-
-            table[k] = (*slot_elem)->node;
-        }
-    }
-
-    // Move all hiredis contexts in cc->nodes to nodes
-    cluster_nodes_swap_ctx(cc->nodes, nodes);
-    if (cc->nodes != NULL) {
-        dictRelease(cc->nodes);
-    }
-    cc->nodes = nodes;
-
-    if (cc->slots != NULL) {
-        cc->slots->nelem = 0;
-        hiarray_destroy(cc->slots);
-    }
-    cc->slots = slots;
-
+    /* Update slot-to-node table before changing cc->nodes since
+     * removal of nodes might trigger user callbacks which may
+     * send commands, which depend on the slot-to-node table. */
     if (cc->table != NULL) {
         hi_free(cc->table);
     }
@@ -1427,43 +1412,40 @@ static int cluster_update_route_by_addr(redisClusterContext *cc, const char *ip,
 
     cc->route_version++;
 
-    freeReplyObject(reply);
+    // Move all hiredis contexts in cc->nodes to nodes
+    cluster_nodes_swap_ctx(cc->nodes, nodes);
 
-    redisFree(c);
-
+    /* Replace cc->nodes before releasing the old dict since
+     * the release procedure might access cc->nodes. */
+    dict *oldnodes = cc->nodes;
+    cc->nodes = nodes;
+    if (oldnodes != NULL) {
+        dictRelease(oldnodes);
+    }
+    if (cc->event_callback != NULL) {
+        cc->event_callback(cc, HIRCLUSTER_EVENT_SLOTMAP_UPDATED,
+                           cc->event_privdata);
+        if (cc->route_version == 1) {
+            /* Special event the first time the slotmap was updated. */
+            cc->event_callback(cc, HIRCLUSTER_EVENT_READY, cc->event_privdata);
+        }
+    }
+    cc->need_update_route = 0;
     return REDIS_OK;
 
 oom:
     __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
     // passthrough
-
 error:
-    if (table != NULL) {
-        hi_free(table);
-    }
-    if (slots != NULL) {
-        if (slots == cc->slots) {
-            cc->slots = NULL;
-        }
-
-        slots->nelem = 0;
-        hiarray_destroy(slots);
-    }
-    if (nodes != NULL) {
-        if (nodes == cc->nodes) {
-            cc->nodes = NULL;
-        }
-        dictRelease(nodes);
-    }
-    freeReplyObject(reply);
-    redisFree(c);
+    hi_free(table);
+    dictRelease(nodes);
     return REDIS_ERR;
 }
 
-int cluster_update_route(redisClusterContext *cc) {
+int redisClusterUpdateSlotmap(redisClusterContext *cc) {
     int ret;
     int flag_err_not_set = 1;
-    cluster_node *node;
+    redisClusterNode *node;
     dictEntry *de;
 
     if (cc == NULL) {
@@ -1511,7 +1493,6 @@ redisClusterContext *redisClusterContextInit(void) {
         return NULL;
 
     cc->max_retry_count = CLUSTER_DEFAULT_MAX_RETRY_COUNT;
-    cc->flags |= REDIS_BLOCK;
     return cc;
 }
 
@@ -1519,6 +1500,11 @@ void redisClusterFree(redisClusterContext *cc) {
 
     if (cc == NULL)
         return;
+
+    if (cc->event_callback) {
+        cc->event_callback(cc, HIRCLUSTER_EVENT_FREE_CONTEXT,
+                           cc->event_privdata);
+    }
 
     if (cc->connect_timeout) {
         hi_free(cc->connect_timeout);
@@ -1535,14 +1521,14 @@ void redisClusterFree(redisClusterContext *cc) {
         cc->table = NULL;
     }
 
-    if (cc->slots != NULL) {
-        cc->slots->nelem = 0;
-        hiarray_destroy(cc->slots);
-        cc->slots = NULL;
-    }
-
     if (cc->nodes != NULL) {
-        dictRelease(cc->nodes);
+        /* Clear cc->nodes before releasing the dict since the release procedure
+           might access cc->nodes. When a node and its hiredis context are freed
+           all pending callbacks are executed. Clearing cc->nodes prevents a pending
+           slotmap update command callback to trigger additional slotmap updates. */
+        dict *nodes = cc->nodes;
+        cc->nodes = NULL;
+        dictRelease(nodes);
     }
 
     if (cc->requests != NULL) {
@@ -1573,7 +1559,7 @@ static int _redisClusterConnect2(redisClusterContext *cc) {
         return REDIS_ERR;
     }
 
-    return cluster_update_route(cc);
+    return redisClusterUpdateSlotmap(cc);
 }
 
 /* Connect to a Redis cluster. On error the field error in the returned
@@ -1589,7 +1575,7 @@ static redisClusterContext *_redisClusterConnect(redisClusterContext *cc,
         return cc;
     }
 
-    cluster_update_route(cc);
+    redisClusterUpdateSlotmap(cc);
 
     return cc;
 }
@@ -1603,10 +1589,7 @@ redisClusterContext *redisClusterConnect(const char *addrs, int flags) {
         return NULL;
     }
 
-    cc->flags |= REDIS_BLOCK;
-    if (flags) {
-        cc->flags |= flags;
-    }
+    cc->flags = flags;
 
     return _redisClusterConnect(cc, addrs);
 }
@@ -1622,10 +1605,7 @@ redisClusterContext *redisClusterConnectWithTimeout(const char *addrs,
         return NULL;
     }
 
-    cc->flags |= REDIS_BLOCK;
-    if (flags) {
-        cc->flags |= flags;
-    }
+    cc->flags = flags;
 
     if (cc->connect_timeout == NULL) {
         cc->connect_timeout = hi_malloc(sizeof(struct timeval));
@@ -1639,27 +1619,9 @@ redisClusterContext *redisClusterConnectWithTimeout(const char *addrs,
     return _redisClusterConnect(cc, addrs);
 }
 
-redisClusterContext *redisClusterConnectNonBlock(const char *addrs, int flags) {
-
-    redisClusterContext *cc;
-
-    cc = redisClusterContextInit();
-
-    if (cc == NULL) {
-        return NULL;
-    }
-
-    cc->flags &= ~REDIS_BLOCK;
-    if (flags) {
-        cc->flags |= flags;
-    }
-
-    return _redisClusterConnect(cc, addrs);
-}
-
 int redisClusterSetOptionAddNode(redisClusterContext *cc, const char *addr) {
     dictEntry *node_entry;
-    cluster_node *node = NULL;
+    redisClusterNode *node = NULL;
     int port, ret;
     sds ip = NULL;
 
@@ -1718,7 +1680,7 @@ int redisClusterSetOptionAddNode(redisClusterContext *cc, const char *addr) {
             goto error;
         }
 
-        node = cluster_node_create();
+        node = createRedisClusterNode();
         if (node == NULL) {
             goto oom;
         }
@@ -1795,25 +1757,19 @@ int redisClusterSetOptionAddNodes(redisClusterContext *cc, const char *addrs) {
     return REDIS_OK;
 }
 
+/* Deprecated function, option has no effect. */
 int redisClusterSetOptionConnectBlock(redisClusterContext *cc) {
-
     if (cc == NULL) {
         return REDIS_ERR;
     }
-
-    cc->flags |= REDIS_BLOCK;
-
     return REDIS_OK;
 }
 
+/* Deprecated function, option has no effect. */
 int redisClusterSetOptionConnectNonBlock(redisClusterContext *cc) {
-
     if (cc == NULL) {
         return REDIS_ERR;
     }
-
-    cc->flags &= ~REDIS_BLOCK;
-
     return REDIS_OK;
 }
 
@@ -1931,36 +1887,39 @@ int redisClusterSetOptionTimeout(redisClusterContext *cc,
         return REDIS_ERR;
     }
 
-    if (cc->command_timeout == NULL) {
-        cc->command_timeout = hi_malloc(sizeof(struct timeval));
-        if (cc->command_timeout == NULL) {
-            __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
-            return REDIS_ERR;
-        }
-        memcpy(cc->command_timeout, &tv, sizeof(struct timeval));
-        return REDIS_OK;
-    }
-
-    if (cc->command_timeout->tv_sec != tv.tv_sec ||
+    if (cc->command_timeout == NULL ||
+        cc->command_timeout->tv_sec != tv.tv_sec ||
         cc->command_timeout->tv_usec != tv.tv_usec) {
+
+        if (cc->command_timeout == NULL) {
+            cc->command_timeout = hi_malloc(sizeof(struct timeval));
+            if (cc->command_timeout == NULL) {
+                __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
+                return REDIS_ERR;
+            }
+        }
+
         memcpy(cc->command_timeout, &tv, sizeof(struct timeval));
 
+        /* Set timeout on already connected nodes */
         if (cc->nodes && dictSize(cc->nodes) > 0) {
             dictEntry *de;
-            cluster_node *node;
+            redisClusterNode *node;
 
             dictIterator di;
             dictInitIterator(&di, cc->nodes);
 
             while ((de = dictNext(&di)) != NULL) {
                 node = dictGetEntryVal(de);
-                if (node->con && node->con->flags & REDIS_CONNECTED &&
-                    node->con->err == 0) {
+                if (node->acon) {
+                    redisAsyncSetTimeout(node->acon, tv);
+                }
+                if (node->con && node->con->err == 0) {
                     redisSetTimeout(node->con, tv);
                 }
 
                 if (node->slaves && listLength(node->slaves) > 0) {
-                    cluster_node *slave;
+                    redisClusterNode *slave;
                     listNode *ln;
 
                     listIter li;
@@ -1968,8 +1927,10 @@ int redisClusterSetOptionTimeout(redisClusterContext *cc,
 
                     while ((ln = listNext(&li)) != NULL) {
                         slave = listNodeValue(ln);
-                        if (slave->con && slave->con->flags & REDIS_CONNECTED &&
-                            slave->con->err == 0) {
+                        if (slave->acon) {
+                            redisAsyncSetTimeout(slave->acon, tv);
+                        }
+                        if (slave->con && slave->con->err == 0) {
                             redisSetTimeout(slave->con, tv);
                         }
                     }
@@ -1997,11 +1958,14 @@ int redisClusterConnect2(redisClusterContext *cc) {
     if (cc == NULL) {
         return REDIS_ERR;
     }
+    /* Clear a previously set shutdown flag since we allow a
+     * reconnection of an async context using this API (legacy). */
+    cc->flags &= ~HIRCLUSTER_FLAG_SHUTDOWN;
 
     return _redisClusterConnect2(cc);
 }
 
-redisContext *ctx_get_by_node(redisClusterContext *cc, cluster_node *node) {
+redisContext *ctx_get_by_node(redisClusterContext *cc, redisClusterNode *node) {
     redisContext *c = NULL;
     if (node == NULL) {
         return NULL;
@@ -2012,12 +1976,12 @@ redisContext *ctx_get_by_node(redisClusterContext *cc, cluster_node *node) {
         if (c->err) {
             redisReconnect(c);
 
-            if (cc->ssl && cc->ssl_init_fn(c, cc->ssl) != REDIS_OK) {
-                __redisClusterSetError(cc, c->err, c->errstr);
+            if (cc->on_connect) {
+                cc->on_connect(c, c->err ? REDIS_ERR : REDIS_OK);
             }
 
-            if (cc->command_timeout && c->err == 0) {
-                redisSetTimeout(c, *cc->command_timeout);
+            if (cc->ssl && cc->ssl_init_fn(c, cc->ssl) != REDIS_OK) {
+                __redisClusterSetError(cc, c->err, c->errstr);
             }
 
             authenticate(cc, c); // err and errstr handled in function
@@ -2030,26 +1994,25 @@ redisContext *ctx_get_by_node(redisClusterContext *cc, cluster_node *node) {
         return NULL;
     }
 
-    if (cc->connect_timeout) {
-        c = redisConnectWithTimeout(node->host, node->port,
-                                    *cc->connect_timeout);
-    } else {
-        c = redisConnect(node->host, node->port);
-    }
+    redisOptions options = {0};
+    REDIS_OPTIONS_SET_TCP(&options, node->host, node->port);
+    options.connect_timeout = cc->connect_timeout;
+    options.command_timeout = cc->command_timeout;
 
+    c = redisConnectWithOptions(&options);
     if (c == NULL) {
         __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
         return NULL;
+    }
+
+    if (cc->on_connect) {
+        cc->on_connect(c, c->err ? REDIS_ERR : REDIS_OK);
     }
 
     if (c->err) {
         __redisClusterSetError(cc, c->err, c->errstr);
         redisFree(c);
         return NULL;
-    }
-
-    if (cc->command_timeout) {
-        redisSetTimeout(c, *cc->command_timeout);
     }
 
     if (cc->ssl && cc->ssl_init_fn(c, cc->ssl) != REDIS_OK) {
@@ -2068,136 +2031,29 @@ redisContext *ctx_get_by_node(redisClusterContext *cc, cluster_node *node) {
     return c;
 }
 
-static cluster_node *node_get_by_table(redisClusterContext *cc,
-                                       uint32_t slot_num) {
-    if (cc == NULL || cc->table == NULL) {
+static redisClusterNode *node_get_by_table(redisClusterContext *cc,
+                                           uint32_t slot_num) {
+    if (cc == NULL) {
         return NULL;
     }
 
     if (slot_num >= REDIS_CLUSTER_SLOTS) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER, "invalid slot");
+        return NULL;
+    }
+
+    if (cc->table == NULL) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER, "slotmap not available");
+        return NULL;
+    }
+
+    if (cc->table[slot_num] == NULL) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                               "slot not served by any node");
         return NULL;
     }
 
     return cc->table[slot_num];
-}
-
-static cluster_node *node_get_which_connected(redisClusterContext *cc) {
-    dictEntry *de;
-    struct cluster_node *node;
-    redisContext *c = NULL;
-
-    if (cc == NULL || cc->nodes == NULL) {
-        return NULL;
-    }
-
-    dictIterator di;
-    dictInitIterator(&di, cc->nodes);
-
-    while ((de = dictNext(&di)) != NULL) {
-        node = dictGetEntryVal(de);
-        if (node == NULL) {
-            continue;
-        }
-
-        c = ctx_get_by_node(cc, node);
-        if (c == NULL || c->err) {
-            continue;
-        }
-
-        redisReply *reply = redisCommand(c, REDIS_COMMAND_PING);
-        if (reply != NULL && reply->type == REDIS_REPLY_STATUS &&
-            reply->str != NULL && strcmp(reply->str, "PONG") == 0) {
-            freeReplyObject(reply);
-            return node;
-        }
-        freeReplyObject(reply);
-    }
-
-    return NULL;
-}
-
-/* Get the cluster config from one node.
- * Return value: config_value string must free by usr.
- */
-static char *cluster_config_get(redisClusterContext *cc,
-                                const char *config_name,
-                                int *config_value_len) {
-    redisContext *c;
-    cluster_node *node;
-    redisReply *reply = NULL, *sub_reply;
-    char *config_value = NULL;
-
-    if (cc == NULL || config_name == NULL || config_value_len == NULL) {
-        return NULL;
-    }
-
-    node = node_get_which_connected(cc);
-    if (node == NULL) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "no reachable node in cluster");
-        goto error;
-    }
-
-    c = ctx_get_by_node(cc, node);
-    if (c == NULL) {
-        goto error;
-    }
-
-    reply = redisCommand(c, "config get %s", config_name);
-    if (reply == NULL) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "reply for config get is null");
-        goto error;
-    }
-
-    if (reply->type != REDIS_REPLY_ARRAY) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "reply for config get type is not array");
-        goto error;
-    }
-
-    if (reply->elements != 2) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "reply for config get elements number is not 2");
-        goto error;
-    }
-
-    sub_reply = reply->element[0];
-    if (sub_reply == NULL || sub_reply->type != REDIS_REPLY_STRING) {
-        __redisClusterSetError(
-            cc, REDIS_ERR_OTHER,
-            "reply for config get config name is not string");
-        goto error;
-    }
-
-    if (strcmp(sub_reply->str, config_name)) {
-        __redisClusterSetError(
-            cc, REDIS_ERR_OTHER,
-            "reply for config get config name is not we want");
-        goto error;
-    }
-
-    sub_reply = reply->element[1];
-    if (sub_reply == NULL || sub_reply->type != REDIS_REPLY_STRING) {
-        __redisClusterSetError(
-            cc, REDIS_ERR_OTHER,
-            "reply for config get config value type is not string");
-        goto error;
-    }
-
-    config_value = sub_reply->str;
-    *config_value_len = sub_reply->len;
-    sub_reply->str = NULL;
-
-    freeReplyObject(reply);
-
-    return config_value;
-
-error:
-
-    freeReplyObject(reply);
-
-    return NULL;
 }
 
 /* Helper function for the redisClusterAppendCommand* family of functions.
@@ -2209,7 +2065,7 @@ error:
 static int __redisClusterAppendCommand(redisClusterContext *cc,
                                        struct cmd *command) {
 
-    cluster_node *node;
+    redisClusterNode *node;
     redisContext *c = NULL;
 
     if (cc == NULL || command == NULL) {
@@ -2218,7 +2074,6 @@ static int __redisClusterAppendCommand(redisClusterContext *cc,
 
     node = node_get_by_table(cc, (uint32_t)command->slot_num);
     if (node == NULL) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER, "node get by slot error");
         return REDIS_ERR;
     }
 
@@ -2242,7 +2097,8 @@ static int __redisClusterAppendCommand(redisClusterContext *cc,
 /* Helper functions for the redisClusterGetReply* family of functions.
  */
 static int __redisClusterGetReplyFromNode(redisClusterContext *cc,
-                                          cluster_node *node, void **reply) {
+                                          redisClusterNode *node,
+                                          void **reply) {
     redisContext *c;
 
     if (cc == NULL || node == NULL || reply == NULL)
@@ -2276,158 +2132,176 @@ static int __redisClusterGetReplyFromNode(redisClusterContext *cc,
 
 static int __redisClusterGetReply(redisClusterContext *cc, int slot_num,
                                   void **reply) {
-    cluster_node *node;
+    redisClusterNode *node;
 
     if (cc == NULL || slot_num < 0 || reply == NULL)
         return REDIS_ERR;
 
     node = node_get_by_table(cc, (uint32_t)slot_num);
     if (node == NULL) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "slot not served by any node");
         return REDIS_ERR;
     }
 
     return __redisClusterGetReplyFromNode(cc, node, reply);
 }
 
-static cluster_node *node_get_by_ask_error_reply(redisClusterContext *cc,
-                                                 redisReply *reply) {
-    sds *part = NULL, *ip_port = NULL;
-    int part_len = 0, ip_port_len = 0, ret;
-    dictEntry *de;
-    cluster_node *node = NULL;
+/* Parses a MOVED or ASK error reply and returns the destination node. The slot
+ * is returned by pointer, if provided. */
+static redisClusterNode *getNodeFromRedirectReply(redisClusterContext *cc,
+                                                  redisReply *reply,
+                                                  int *slotptr) {
+    redisClusterNode *node = NULL;
+    sds *part = NULL;
+    int part_len = 0;
+    char *p;
 
-    if (cc == NULL || reply == NULL) {
-        return NULL;
-    }
-
-    if (cluster_reply_error_type(reply) != CLUSTER_ERR_ASK) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER, "reply is not ask error!");
-        return NULL;
-    }
-
+    /* Expecting ["ASK" | "MOVED", "<slot>", "<endpoint>:<port>"] */
     part = sdssplitlen(reply->str, reply->len, " ", 1, &part_len);
     if (part == NULL) {
         goto oom;
     }
-
-    if (part_len == 3) {
-        ip_port = sdssplitlen(part[2], sdslen(part[2]), ":", 1, &ip_port_len);
-        if (ip_port == NULL) {
-            goto oom;
-        }
-
-        if (ip_port_len == 2) {
-            de = dictFind(cc->nodes, part[2]);
-            if (de == NULL) {
-                node = cluster_node_create();
-                if (node == NULL) {
-                    goto oom;
-                }
-                node->addr = part[1];
-                node->host = ip_port[0];
-                node->port = hi_atoi(ip_port[1], sdslen(ip_port[1]));
-                node->role = REDIS_ROLE_MASTER;
-
-                sds key = sdsnewlen(node->addr, sdslen(node->addr));
-                if (key == NULL) {
-                    goto oom;
-                }
-
-                ret = dictAdd(cc->nodes, key, node);
-                if (ret != DICT_OK) {
-                    sdsfree(key);
-                    goto oom;
-                }
-
-                part[1] = NULL;
-                ip_port[0] = NULL;
-            } else {
-                node = de->val;
-                goto done;
-            }
-        } else {
-            __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                                   "ask error reply address part parse error!");
-
-            goto done;
-        }
-
-    } else {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                               "ask error reply parse error!");
-
+    if (part_len != 3) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER, "failed to parse redirect");
         goto done;
+    }
+
+    /* Parse slot if requested. */
+    if (slotptr != NULL) {
+        *slotptr = hi_atoi(part[1], sdslen(part[1]));
+    }
+
+    /* Find the last occurance of the port separator since
+     * IPv6 addresses can contain ':' */
+    if ((p = strrchr(part[2], IP_PORT_SEPARATOR)) == NULL) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                               "port separator missing in redirect");
+        goto done;
+    }
+    // p includes separator
+
+    /* Empty endpoint not supported yet */
+    if (p - part[2] == 0) {
+        __redisClusterSetError(cc, REDIS_ERR_OTHER,
+                               "endpoint missing in redirect");
+        goto done;
+    }
+
+    dictEntry *de = dictFind(cc->nodes, part[2]);
+    if (de != NULL) {
+        node = de->val;
+        goto done;
+    }
+
+    /* Add this node since it was unknown */
+    node = createRedisClusterNode();
+    if (node == NULL) {
+        goto oom;
+    }
+    node->role = REDIS_ROLE_MASTER;
+    node->addr = part[2];
+    part[2] = NULL; /* Memory ownership moved */
+
+    node->host = sdsnewlen(node->addr, p - node->addr);
+    if (node->host == NULL) {
+        goto oom;
+    }
+    p++; // remove found separator character
+    node->port = hi_atoi(p, strlen(p));
+
+    sds key = sdsnewlen(node->addr, sdslen(node->addr));
+    if (key == NULL) {
+        goto oom;
+    }
+
+    if (dictAdd(cc->nodes, key, node) != DICT_OK) {
+        sdsfree(key);
+        goto oom;
     }
 
 done:
     sdsfreesplitres(part, part_len);
-    sdsfreesplitres(ip_port, ip_port_len);
     return node;
 
 oom:
     __redisClusterSetError(cc, REDIS_ERR_OOM, "Out of memory");
     sdsfreesplitres(part, part_len);
-    sdsfreesplitres(ip_port, ip_port_len);
+    if (node != NULL) {
+        sdsfree(node->addr);
+        sdsfree(node->host);
+        hi_free(node);
+    }
+
     return NULL;
 }
 
 static void *redis_cluster_command_execute(redisClusterContext *cc,
                                            struct cmd *command) {
-    int ret;
     void *reply = NULL;
-    cluster_node *node;
+    redisClusterNode *node;
     redisContext *c = NULL;
     int error_type;
+    redisContext *c_updating_route = NULL;
 
 retry:
 
     node = node_get_by_table(cc, (uint32_t)command->slot_num);
     if (node == NULL) {
-        __redisClusterSetError(cc, REDIS_ERR_OTHER, "node get by table error");
-        return NULL;
+        /* Update the slotmap since the slot is not served. */
+        if (redisClusterUpdateSlotmap(cc) != REDIS_OK) {
+            goto error;
+        }
+        node = node_get_by_table(cc, (uint32_t)command->slot_num);
+        if (node == NULL) {
+            /* Return error since the slot is still not served. */
+            goto error;
+        }
     }
 
     c = ctx_get_by_node(cc, node);
-    if (c == NULL) {
-        return NULL;
-    } else if (c->err) {
-        node = node_get_which_connected(cc);
+    if (c == NULL || c->err) {
+        /* Failed to connect. Maybe there was a failover and this node is gone.
+         * Update slotmap to find out. */
+        if (redisClusterUpdateSlotmap(cc) != REDIS_OK) {
+            goto error;
+        }
+
+        node = node_get_by_table(cc, (uint32_t)command->slot_num);
         if (node == NULL) {
-            __redisClusterSetError(cc, REDIS_ERR_OTHER,
-                                   "no reachable node in cluster");
-            return NULL;
+            goto error;
         }
-
-        cc->retry_count++;
-        if (cc->retry_count > cc->max_retry_count) {
-            __redisClusterSetError(cc, REDIS_ERR_CLUSTER_TOO_MANY_RETRIES,
-                                   "too many cluster retries");
-            return NULL;
-        }
-
         c = ctx_get_by_node(cc, node);
         if (c == NULL) {
-            return NULL;
+            goto error;
         } else if (c->err) {
             __redisClusterSetError(cc, c->err, c->errstr);
-            return NULL;
+            goto error;
         }
     }
 
+moved_retry:
 ask_retry:
 
     if (redisAppendFormattedCommand(c, command->cmd, command->clen) !=
         REDIS_OK) {
         __redisClusterSetError(cc, c->err, c->errstr);
-        return NULL;
+        goto error;
     }
 
-    reply = __redisBlockForReply(c);
-    if (reply == NULL) {
+    /* If update slotmap has been scheduled, do that in the same pipeline. */
+    if (cc->need_update_route && c_updating_route == NULL) {
+        if (clusterUpdateRouteSendCommand(cc, c) == REDIS_OK) {
+            c_updating_route = c;
+        }
+    }
+
+    if (redisGetReply(c, &reply) != REDIS_OK) {
         __redisClusterSetError(cc, c->err, c->errstr);
-        return NULL;
+        /* We may need to update the slotmap if this node is removed from the
+         * cluster, but the current request may have already timed out so we
+         * schedule it for later. */
+        if (c->err != REDIS_ERR_OOM)
+            cc->need_update_route = 1;
+        goto error;
     }
 
     error_type = cluster_reply_error_type(reply);
@@ -2436,30 +2310,56 @@ ask_retry:
         if (cc->retry_count > cc->max_retry_count) {
             __redisClusterSetError(cc, REDIS_ERR_CLUSTER_TOO_MANY_RETRIES,
                                    "too many cluster retries");
-            freeReplyObject(reply);
-            return NULL;
+            goto error;
         }
 
+        int slot = -1;
         switch (error_type) {
         case CLUSTER_ERR_MOVED:
+            node = getNodeFromRedirectReply(cc, reply, &slot);
             freeReplyObject(reply);
             reply = NULL;
-            ret = cluster_update_route(cc);
-            if (ret != REDIS_OK) {
-                __redisClusterSetError(
-                    cc, REDIS_ERR_OTHER,
-                    "route update error, please recreate redisClusterContext!");
-                return NULL;
+
+            if (node == NULL) {
+                /* Failed to parse redirect. Specific error already set. */
+                goto error;
             }
 
-            goto retry;
+            /* Update the slot mapping entry for this slot. */
+            if (slot >= 0) {
+                cc->table[slot] = node;
+            }
+
+            if (c_updating_route == NULL) {
+                if (clusterUpdateRouteSendCommand(cc, c) == REDIS_OK) {
+                    /* Deferred update route using the node that sent the
+                     * redirect. */
+                    c_updating_route = c;
+                } else if (redisClusterUpdateSlotmap(cc) == REDIS_OK) {
+                    /* Synchronous update route successful using new connection. */
+                    cc->err = 0;
+                    cc->errstr[0] = '\0';
+                } else {
+                    /* Failed to update route. Specific error already set. */
+                    goto error;
+                }
+            }
+
+            c = ctx_get_by_node(cc, node);
+            if (c == NULL) {
+                goto error;
+            } else if (c->err) {
+                __redisClusterSetError(cc, c->err, c->errstr);
+                goto error;
+            }
+
+            goto moved_retry;
 
             break;
         case CLUSTER_ERR_ASK:
-            node = node_get_by_ask_error_reply(cc, reply);
+            node = getNodeFromRedirectReply(cc, reply, NULL);
             if (node == NULL) {
-                freeReplyObject(reply);
-                return NULL;
+                goto error;
             }
 
             freeReplyObject(reply);
@@ -2467,16 +2367,16 @@ ask_retry:
 
             c = ctx_get_by_node(cc, node);
             if (c == NULL) {
-                return NULL;
+                goto error;
             } else if (c->err) {
                 __redisClusterSetError(cc, c->err, c->errstr);
-                return NULL;
+                goto error;
             }
 
             reply = redisCommand(c, REDIS_COMMAND_ASKING);
             if (reply == NULL) {
                 __redisClusterSetError(cc, c->err, c->errstr);
-                return NULL;
+                goto error;
             }
 
             freeReplyObject(reply);
@@ -2486,7 +2386,6 @@ ask_retry:
 
             break;
         case CLUSTER_ERR_TRYAGAIN:
-        case CLUSTER_ERR_CROSSSLOT:
         case CLUSTER_ERR_CLUSTERDOWN:
             freeReplyObject(reply);
             reply = NULL;
@@ -2496,6 +2395,30 @@ ask_retry:
         default:
 
             break;
+        }
+    }
+
+    goto done;
+
+error:
+    if (reply) {
+        freeReplyObject(reply);
+        reply = NULL;
+    }
+
+done:
+    if (c_updating_route) {
+        /* Deferred CLUSTER SLOTS or CLUSTER NODES in progress. Wait for the
+         * reply and handle it. */
+        if (clusterUpdateRouteHandleReply(cc, c_updating_route) != REDIS_OK) {
+            /* Clear error and update synchronously using another node. */
+            cc->err = 0;
+            cc->errstr[0] = '\0';
+            if (redisClusterUpdateSlotmap(cc) != REDIS_OK) {
+                /* Clear the reply to indicate failure. */
+                freeReplyObject(reply);
+                reply = NULL;
+            }
         }
     }
 
@@ -2977,6 +2900,28 @@ void redisClusterSetMaxRedirect(redisClusterContext *cc, int max_retry_count) {
     cc->max_retry_count = max_retry_count;
 }
 
+int redisClusterSetConnectCallback(redisClusterContext *cc,
+                                   void(fn)(const redisContext *c,
+                                            int status)) {
+    if (cc->on_connect == NULL) {
+        cc->on_connect = fn;
+        return REDIS_OK;
+    }
+    return REDIS_ERR;
+}
+
+int redisClusterSetEventCallback(redisClusterContext *cc,
+                                 void(fn)(const redisClusterContext *cc,
+                                          int event, void *privdata),
+                                 void *privdata) {
+    if (cc->event_callback == NULL) {
+        cc->event_callback = fn;
+        cc->event_privdata = privdata;
+        return REDIS_OK;
+    }
+    return REDIS_ERR;
+}
+
 void *redisClusterFormattedCommand(redisClusterContext *cc, char *cmd,
                                    int len) {
     redisReply *reply = NULL;
@@ -3110,12 +3055,13 @@ void *redisClusterCommand(redisClusterContext *cc, const char *format, ...) {
     return reply;
 }
 
-void *redisClusterCommandToNode(redisClusterContext *cc, cluster_node *node,
-                                const char *format, ...) {
+void *redisClustervCommandToNode(redisClusterContext *cc,
+                                 redisClusterNode *node, const char *format,
+                                 va_list ap) {
     redisContext *c;
-    va_list ap;
     int ret;
-    redisReply *reply;
+    void *reply;
+    int updating_slotmap = 0;
 
     c = ctx_get_by_node(cc, node);
     if (c == NULL) {
@@ -3125,20 +3071,52 @@ void *redisClusterCommandToNode(redisClusterContext *cc, cluster_node *node,
         return NULL;
     }
 
-    va_start(ap, format);
+    if (cc->err) {
+        cc->err = 0;
+        memset(cc->errstr, '\0', sizeof(cc->errstr));
+    }
+
     ret = redisvAppendCommand(c, format, ap);
-    va_end(ap);
 
     if (ret != REDIS_OK) {
         __redisClusterSetError(cc, c->err, c->errstr);
         return NULL;
     }
 
-    reply = __redisBlockForReply(c);
-    if (reply == NULL) {
+    if (cc->need_update_route) {
+        /* Pipeline slotmap update on the same connection. */
+        if (clusterUpdateRouteSendCommand(cc, c) == REDIS_OK) {
+            updating_slotmap = 1;
+        }
+    }
+
+    if (redisGetReply(c, &reply) != REDIS_OK) {
         __redisClusterSetError(cc, c->err, c->errstr);
+        if (c->err != REDIS_ERR_OOM)
+            cc->need_update_route = 1;
         return NULL;
     }
+
+    if (updating_slotmap) {
+        /* Handle reply from pipelined CLUSTER SLOTS or CLUSTER NODES. */
+        if (clusterUpdateRouteHandleReply(cc, c) != REDIS_OK) {
+            /* Ignore error. Update will be triggered on the next command. */
+            cc->err = 0;
+            cc->errstr[0] = '\0';
+        }
+    }
+
+    return reply;
+}
+
+void *redisClusterCommandToNode(redisClusterContext *cc, redisClusterNode *node,
+                                const char *format, ...) {
+    va_list ap;
+    redisReply *reply = NULL;
+
+    va_start(ap, format);
+    reply = redisClustervCommandToNode(cc, node, format, ap);
+    va_end(ap);
 
     return reply;
 }
@@ -3279,7 +3257,6 @@ int redisClustervAppendCommand(redisClusterContext *cc, const char *format,
 
 int redisClusterAppendCommand(redisClusterContext *cc, const char *format,
                               ...) {
-
     int ret;
     va_list ap;
 
@@ -3294,10 +3271,10 @@ int redisClusterAppendCommand(redisClusterContext *cc, const char *format,
     return ret;
 }
 
-int redisClusterAppendCommandToNode(redisClusterContext *cc, cluster_node *node,
-                                    const char *format, ...) {
+int redisClustervAppendCommandToNode(redisClusterContext *cc,
+                                     redisClusterNode *node, const char *format,
+                                     va_list ap) {
     redisContext *c;
-    va_list ap;
     struct cmd *command = NULL;
     char *cmd = NULL;
     int len;
@@ -3318,10 +3295,7 @@ int redisClusterAppendCommandToNode(redisClusterContext *cc, cluster_node *node,
         return REDIS_ERR;
     }
 
-    /* Allocate cmd and encode the variadic command */
-    va_start(ap, format);
     len = redisvFormatCommand(&cmd, format, ap);
-    va_end(ap);
 
     if (len == -1) {
         goto oom;
@@ -3360,6 +3334,23 @@ oom:
     return REDIS_ERR;
 }
 
+int redisClusterAppendCommandToNode(redisClusterContext *cc,
+                                    redisClusterNode *node, const char *format,
+                                    ...) {
+    int ret;
+    va_list ap;
+
+    if (cc == NULL || node == NULL || format == NULL) {
+        return REDIS_ERR;
+    }
+
+    va_start(ap, format);
+    ret = redisClustervAppendCommandToNode(cc, node, format, ap);
+    va_end(ap);
+
+    return ret;
+}
+
 int redisClusterAppendCommandArgv(redisClusterContext *cc, int argc,
                                   const char **argv, const size_t *argvlen) {
     int ret;
@@ -3381,7 +3372,7 @@ int redisClusterAppendCommandArgv(redisClusterContext *cc, int argc,
 
 static int redisClusterSendAll(redisClusterContext *cc) {
     dictEntry *de;
-    struct cluster_node *node;
+    redisClusterNode *node;
     redisContext *c = NULL;
     int wdone = 0;
 
@@ -3403,14 +3394,12 @@ static int redisClusterSendAll(redisClusterContext *cc) {
             continue;
         }
 
-        if (c->flags & REDIS_BLOCK) {
-            /* Write until done */
-            do {
-                if (redisBufferWrite(c, &wdone) == REDIS_ERR) {
-                    return REDIS_ERR;
-                }
-            } while (!wdone);
-        }
+        /* Write until done */
+        do {
+            if (redisBufferWrite(c, &wdone) == REDIS_ERR) {
+                return REDIS_ERR;
+            }
+        } while (!wdone);
     }
 
     return REDIS_OK;
@@ -3418,7 +3407,7 @@ static int redisClusterSendAll(redisClusterContext *cc) {
 
 static int redisClusterClearAll(redisClusterContext *cc) {
     dictEntry *de;
-    struct cluster_node *node;
+    redisClusterNode *node;
     redisContext *c = NULL;
 
     if (cc == NULL) {
@@ -3573,8 +3562,10 @@ void redisClusterReset(redisClusterContext *cc) {
     if (cc->err) {
         redisClusterClearAll(cc);
     } else {
+        /* Write/flush each nodes output buffer to socket */
         redisClusterSendAll(cc);
 
+        /* Expect a reply for each pipelined request */
         do {
             status = redisClusterGetReply(cc, &reply);
             if (status == REDIS_OK) {
@@ -3592,11 +3583,9 @@ void redisClusterReset(redisClusterContext *cc) {
     }
 
     if (cc->need_update_route) {
-        status = cluster_update_route(cc);
+        status = redisClusterUpdateSlotmap(cc);
         if (status != REDIS_OK) {
-            __redisClusterSetError(
-                cc, REDIS_ERR_OTHER,
-                "route update error, please recreate redisClusterContext!");
+            /* Specific error already set */
             return;
         }
         cc->need_update_route = 0;
@@ -3662,16 +3651,16 @@ static void cluster_async_data_free(cluster_async_data *cad) {
 }
 
 static void unlinkAsyncContextAndNode(void *data) {
-    cluster_node *node;
+    redisClusterNode *node;
 
     if (data) {
-        node = (cluster_node *)(data);
+        node = (redisClusterNode *)(data);
         node->acon = NULL;
     }
 }
 
 redisAsyncContext *actx_get_by_node(redisClusterAsyncContext *acc,
-                                    cluster_node *node) {
+                                    redisClusterNode *node) {
     redisAsyncContext *ac;
     int ret;
 
@@ -3684,7 +3673,13 @@ redisAsyncContext *actx_get_by_node(redisClusterAsyncContext *acc,
         if (ac->c.err == 0) {
             return ac;
         } else {
-            NOT_REACHED();
+            /* The cluster node has a hiredis context with errors. Hiredis
+             * will asynchronously destruct the context and unlink it from
+             * the cluster node object. Return an error until done.
+             * An example scenario is when sending a command from a command
+             * callback, which has a NULL reply due to a disconnect. */
+            __redisClusterAsyncSetError(acc, ac->c.err, ac->c.errstr);
+            return NULL;
         }
     }
 
@@ -3696,7 +3691,14 @@ redisAsyncContext *actx_get_by_node(redisClusterAsyncContext *acc,
         return NULL;
     }
 
-    ac = redisAsyncConnect(node->host, node->port);
+    redisOptions options = {0};
+    REDIS_OPTIONS_SET_TCP(&options, node->host, node->port);
+    options.connect_timeout = acc->cc->connect_timeout;
+    options.command_timeout = acc->cc->command_timeout;
+
+    node->lastConnectionAttempt = hi_usec_now();
+
+    ac = redisAsyncConnectWithOptions(&options);
     if (ac == NULL) {
         __redisClusterAsyncSetError(acc, REDIS_ERR_OOM, "Out of memory");
         return NULL;
@@ -3745,6 +3747,11 @@ redisAsyncContext *actx_get_by_node(redisClusterAsyncContext *acc,
     if (acc->onConnect) {
         redisAsyncSetConnectCallback(ac, acc->onConnect);
     }
+#ifndef HIRCLUSTER_NO_NONCONST_CONNECT_CB
+    else if (acc->onConnectNC) {
+        redisAsyncSetConnectCallbackNC(ac, acc->onConnectNC);
+    }
+#endif
 
     if (acc->onDisconnect) {
         redisAsyncSetDisconnectCallback(ac, acc->onDisconnect);
@@ -3757,51 +3764,7 @@ redisAsyncContext *actx_get_by_node(redisClusterAsyncContext *acc,
     return ac;
 }
 
-static redisAsyncContext *
-actx_get_after_update_route_by_slot(redisClusterAsyncContext *acc,
-                                    int slot_num) {
-    int ret;
-    redisClusterContext *cc;
-    redisAsyncContext *ac;
-    cluster_node *node;
-
-    if (acc == NULL || slot_num < 0) {
-        return NULL;
-    }
-
-    cc = acc->cc;
-    if (cc == NULL) {
-        return NULL;
-    }
-
-    ret = cluster_update_route(cc);
-    if (ret != REDIS_OK) {
-        __redisClusterAsyncSetError(
-            acc, REDIS_ERR_OTHER,
-            "route update error, please recreate redisClusterContext!");
-        return NULL;
-    }
-
-    node = node_get_by_table(cc, (uint32_t)slot_num);
-    if (node == NULL) {
-        __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER,
-                                    "node get by table error");
-        return NULL;
-    }
-
-    ac = actx_get_by_node(acc, node);
-    if (ac == NULL) {
-        /* Specific error already set */
-        return NULL;
-    } else if (ac->err) {
-        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
-        return NULL;
-    }
-
-    return ac;
-}
-
-redisClusterAsyncContext *redisClusterAsyncContextInit() {
+redisClusterAsyncContext *redisClusterAsyncContextInit(void) {
     redisClusterContext *cc;
     redisClusterAsyncContext *acc;
 
@@ -3809,8 +3772,6 @@ redisClusterAsyncContext *redisClusterAsyncContextInit() {
     if (cc == NULL) {
         return NULL;
     }
-
-    cc->flags &= ~REDIS_BLOCK;
 
     acc = redisClusterAsyncInitialize(cc);
     if (acc == NULL) {
@@ -3827,7 +3788,7 @@ redisClusterAsyncContext *redisClusterAsyncConnect(const char *addrs,
     redisClusterContext *cc;
     redisClusterAsyncContext *acc;
 
-    cc = redisClusterConnectNonBlock(addrs, flags);
+    cc = redisClusterConnect(addrs, flags);
     if (cc == NULL) {
         return NULL;
     }
@@ -3841,14 +3802,36 @@ redisClusterAsyncContext *redisClusterAsyncConnect(const char *addrs,
     return acc;
 }
 
+int redisClusterAsyncConnect2(redisClusterAsyncContext *acc) {
+    /* An adapter to an async event library is required. */
+    if (acc->adapter == NULL) {
+        return REDIS_ERR;
+    }
+    return updateSlotMapAsync(acc, NULL /*any node*/);
+}
+
 int redisClusterAsyncSetConnectCallback(redisClusterAsyncContext *acc,
                                         redisConnectCallback *fn) {
-    if (acc->onConnect == NULL) {
-        acc->onConnect = fn;
-        return REDIS_OK;
-    }
-    return REDIS_ERR;
+    if (acc->onConnect != NULL)
+        return REDIS_ERR;
+#ifndef HIRCLUSTER_NO_NONCONST_CONNECT_CB
+    if (acc->onConnectNC != NULL)
+        return REDIS_ERR;
+#endif
+    acc->onConnect = fn;
+    return REDIS_OK;
 }
+
+#ifndef HIRCLUSTER_NO_NONCONST_CONNECT_CB
+int redisClusterAsyncSetConnectCallbackNC(redisClusterAsyncContext *acc,
+                                          redisConnectCallbackNC *fn) {
+    if (acc->onConnectNC != NULL || acc->onConnect != NULL) {
+        return REDIS_ERR;
+    }
+    acc->onConnectNC = fn;
+    return REDIS_OK;
+}
+#endif
 
 int redisClusterAsyncSetDisconnectCallback(redisClusterAsyncContext *acc,
                                            redisDisconnectCallback *fn) {
@@ -3859,36 +3842,154 @@ int redisClusterAsyncSetDisconnectCallback(redisClusterAsyncContext *acc,
     return REDIS_ERR;
 }
 
-static void redisClusterAsyncCallback(redisAsyncContext *ac, void *r,
-                                      void *privdata) {
-    redisClusterAsyncContext *acc;
-    redisReply *reply = r;
-    cluster_async_data *cad = privdata;
-
-    if (cad == NULL)
-        goto error;
-
-    acc = cad->acc;
-    if (acc == NULL)
-        goto error;
+/* Reply callback function for CLUSTER SLOTS */
+void clusterSlotsReplyCallback(redisAsyncContext *ac, void *r, void *privdata) {
+    UNUSED(ac);
+    redisReply *reply = (redisReply *)r;
+    redisClusterAsyncContext *acc = (redisClusterAsyncContext *)privdata;
+    acc->lastSlotmapUpdateAttempt = hi_usec_now();
 
     if (reply == NULL) {
-        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
+        /* Retry using available nodes */
+        updateSlotMapAsync(acc, NULL);
+        return;
     }
 
-    /* Call the user-registered function */
-    if (acc->err) {
-        cad->callback(acc, NULL, cad->privdata);
+    redisClusterContext *cc = acc->cc;
+    dict *nodes = parse_cluster_slots(cc, &ac->c, reply);
+    if (updateNodesAndSlotmap(cc, nodes) != REDIS_OK) {
+        /* Retry using available nodes */
+        updateSlotMapAsync(acc, NULL);
+    }
+}
+
+/* Reply callback function for CLUSTER NODES */
+void clusterNodesReplyCallback(redisAsyncContext *ac, void *r, void *privdata) {
+    redisReply *reply = (redisReply *)r;
+    redisClusterAsyncContext *acc = (redisClusterAsyncContext *)privdata;
+    acc->lastSlotmapUpdateAttempt = hi_usec_now();
+
+    if (reply == NULL) {
+        /* Retry using available nodes */
+        updateSlotMapAsync(acc, NULL);
+        return;
+    }
+
+    redisClusterContext *cc = acc->cc;
+    dict *nodes = parse_cluster_nodes(cc, &ac->c, reply);
+    if (updateNodesAndSlotmap(cc, nodes) != REDIS_OK) {
+        /* Retry using available nodes */
+        updateSlotMapAsync(acc, NULL);
+    }
+}
+
+#define nodeIsConnected(n)                                                     \
+    ((n)->acon != NULL && (n)->acon->err == 0 &&                               \
+     (n)->acon->c.flags & REDIS_CONNECTED)
+
+/* Select a node.
+ * Primarily selects a connected node found close to a randomly picked index of
+ * all known nodes. The random index should give a more even distribution of
+ * selected nodes. If no connected node is found while iterating to this index
+ * the remaining nodes are also checked until a connected node is found.
+ * If no connected node is found a node for which a connect has not been attempted
+ * within throttle-time, and is found near the picked index, is selected.
+ */
+static redisClusterNode *selectNode(dict *nodes) {
+    redisClusterNode *node, *selected = NULL;
+    dictIterator di;
+    dictInitIterator(&di, nodes);
+
+    int64_t throttleLimit = hi_usec_now() - SLOTMAP_UPDATE_THROTTLE_USEC;
+    unsigned long currentIndex = 0;
+    unsigned long checkIndex = random() % dictSize(nodes);
+
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        node = dictGetEntryVal(de);
+
+        if (nodeIsConnected(node)) {
+            /* Keep any connected node */
+            selected = node;
+        } else if (node->lastConnectionAttempt < throttleLimit &&
+                   (selected == NULL || (currentIndex < checkIndex &&
+                                         !nodeIsConnected(selected)))) {
+            /* Keep an accepted node when none is yet found, or
+               any accepted node until the chosen index is reached */
+            selected = node;
+        }
+
+        /* Return a found connected node when chosen index is reached. */
+        if (currentIndex >= checkIndex && selected != NULL &&
+            nodeIsConnected(selected))
+            break;
+        currentIndex += 1;
+    }
+    return selected;
+}
+
+/* Update the slot map by querying a selected cluster node. If ac is NULL, an
+ * arbitrary connected node is selected. */
+static int updateSlotMapAsync(redisClusterAsyncContext *acc,
+                              redisAsyncContext *ac) {
+    if (acc->lastSlotmapUpdateAttempt == SLOTMAP_UPDATE_ONGOING) {
+        /* Don't allow concurrent slot map updates. */
+        return REDIS_ERR;
+    }
+    if (acc->cc->flags & HIRCLUSTER_FLAG_SHUTDOWN) {
+        /* No slot map updates during a client shutdown. */
+        return REDIS_ERR;
+    }
+
+    if (ac == NULL) {
+        if (acc->cc->nodes == NULL) {
+            __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER, "no nodes added");
+            goto error;
+        }
+
+        redisClusterNode *node = selectNode(acc->cc->nodes);
+        if (node == NULL) {
+            goto error;
+        }
+
+        /* Get hiredis context, connect if needed */
+        ac = actx_get_by_node(acc, node);
+    }
+    if (ac == NULL)
+        goto error; /* Specific error already set */
+
+    /* Send a command depending of config */
+    int status;
+    if (acc->cc->flags & HIRCLUSTER_FLAG_ROUTE_USE_SLOTS) {
+        status = redisAsyncCommand(ac, clusterSlotsReplyCallback, acc,
+                                   REDIS_COMMAND_CLUSTER_SLOTS);
     } else {
-        cad->callback(acc, r, cad->privdata);
+        status = redisAsyncCommand(ac, clusterNodesReplyCallback, acc,
+                                   REDIS_COMMAND_CLUSTER_NODES);
+    }
+
+    if (status == REDIS_OK) {
+        acc->lastSlotmapUpdateAttempt = SLOTMAP_UPDATE_ONGOING;
+        return REDIS_OK;
     }
 
 error:
-    cluster_async_data_free(cad);
+    acc->lastSlotmapUpdateAttempt = hi_usec_now();
+    return REDIS_ERR;
 }
 
-static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
-                                           void *privdata) {
+/* Start a slotmap update if the throttling allows. */
+static void throttledUpdateSlotMapAsync(redisClusterAsyncContext *acc,
+                                        redisAsyncContext *ac) {
+    if (acc->lastSlotmapUpdateAttempt != SLOTMAP_UPDATE_ONGOING &&
+        (acc->lastSlotmapUpdateAttempt + SLOTMAP_UPDATE_THROTTLE_USEC) <
+            hi_usec_now()) {
+        updateSlotMapAsync(acc, ac);
+    }
+}
+
+static void redisClusterAsyncCallback(redisAsyncContext *ac, void *r,
+                                      void *privdata) {
     int ret;
     redisReply *reply = r;
     cluster_async_data *cad = privdata;
@@ -3896,9 +3997,8 @@ static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
     redisClusterContext *cc;
     redisAsyncContext *ac_retry = NULL;
     int error_type;
-    cluster_node *node;
+    redisClusterNode *node;
     struct cmd *command;
-    int64_t now, next;
 
     if (cad == NULL) {
         goto error;
@@ -3920,79 +4020,21 @@ static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
     }
 
     if (reply == NULL) {
-        // Note:
-        // I can't decide which is the best way to deal with connect
-        // problem for hiredis cluster async api.
-        // But now the way is : when enough null reply for a node,
-        // we will update the route after the cluster node timeout.
-        // If you have a better idea, please contact with me. Thank you.
-        // My email: diguo58@gmail.com
-
-        node = (cluster_node *)(ac->data);
-        ASSERT(node != NULL);
-
+        /* Copy reply specific error from hiredis */
         __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
 
-        if (cc->update_route_time != 0) {
-            now = hi_usec_now();
-            if (now >= cc->update_route_time) {
-                ret = cluster_update_route(cc);
-                if (ret != REDIS_OK) {
-                    __redisClusterAsyncSetError(
-                        acc, REDIS_ERR_OTHER,
-                        "route update error, please recreate "
-                        "redisClusterContext!");
-                }
+        node = (redisClusterNode *)ac->data;
+        if (node == NULL)
+            goto done; /* Node already removed from topology */
 
-                cc->update_route_time = 0LL;
-            }
-
-            goto done;
-        }
-
-        node->failure_count++;
-        if (node->failure_count > cc->max_retry_count) {
-            char *cluster_timeout_str;
-            int cluster_timeout_str_len;
-            int cluster_timeout;
-
-            node->failure_count = 0;
-            if (cc->update_route_time != 0) {
-                goto done;
-            }
-
-            cluster_timeout_str = cluster_config_get(cc, "cluster-node-timeout",
-                                                     &cluster_timeout_str_len);
-            if (cluster_timeout_str == NULL) {
-                __redisClusterAsyncSetError(acc, cc->err, cc->errstr);
-                goto done;
-            }
-
-            cluster_timeout =
-                hi_atoi(cluster_timeout_str, cluster_timeout_str_len);
-            hi_free(cluster_timeout_str);
-
-            if (cluster_timeout <= 0) {
-                __redisClusterAsyncSetError(
-                    acc, REDIS_ERR_OTHER,
-                    "cluster_timeout_str convert to integer error");
-                goto done;
-            }
-
-            now = hi_usec_now();
-            if (now < 0) {
-                __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER,
-                                            "get now usec time error");
-                goto done;
-            }
-
-            next = now + (cluster_timeout * 1000LL);
-
-            cc->update_route_time = next;
-        }
-
+        /* Start a slotmap update when the throttling allows */
+        throttledUpdateSlotMapAsync(acc, NULL);
         goto done;
     }
+
+    /* Skip retry handling when not expected, or during a client shutdown. */
+    if (cad->retry_count == NO_RETRY || cc->flags & HIRCLUSTER_FLAG_SHUTDOWN)
+        goto done;
 
     error_type = cluster_reply_error_type(reply);
 
@@ -4005,17 +4047,26 @@ static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
             goto done;
         }
 
+        int slot = -1;
         switch (error_type) {
         case CLUSTER_ERR_MOVED:
-            ac_retry =
-                actx_get_after_update_route_by_slot(acc, command->slot_num);
-            if (ac_retry == NULL) {
+            /* Initiate slot mapping update using the node that sent MOVED. */
+            throttledUpdateSlotMapAsync(acc, ac);
+
+            node = getNodeFromRedirectReply(cc, reply, &slot);
+            if (node == NULL) {
+                __redisClusterAsyncSetError(acc, cc->err, cc->errstr);
                 goto done;
             }
+            /* Update the slot mapping entry for this slot. */
+            if (slot >= 0) {
+                cc->table[slot] = node;
+            }
+            ac_retry = actx_get_by_node(acc, node);
 
             break;
         case CLUSTER_ERR_ASK:
-            node = node_get_by_ask_error_reply(cc, reply);
+            node = getNodeFromRedirectReply(cc, reply, NULL);
             if (node == NULL) {
                 __redisClusterAsyncSetError(acc, cc->err, cc->errstr);
                 goto done;
@@ -4024,10 +4075,6 @@ static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
             ac_retry = actx_get_by_node(acc, node);
             if (ac_retry == NULL) {
                 /* Specific error already set */
-                goto done;
-            } else if (ac_retry->err) {
-                __redisClusterAsyncSetError(acc, ac_retry->err,
-                                            ac_retry->errstr);
                 goto done;
             }
 
@@ -4038,7 +4085,6 @@ static void redisClusterAsyncRetryCallback(redisAsyncContext *ac, void *r,
 
             break;
         case CLUSTER_ERR_TRYAGAIN:
-        case CLUSTER_ERR_CROSSSLOT:
         case CLUSTER_ERR_CLUSTERDOWN:
             ac_retry = ac;
 
@@ -4076,8 +4122,8 @@ done:
 
 retry:
 
-    ret = redisAsyncFormattedCommand(ac_retry, redisClusterAsyncRetryCallback,
-                                     cad, command->cmd, command->clen);
+    ret = redisAsyncFormattedCommand(ac_retry, redisClusterAsyncCallback, cad,
+                                     command->cmd, command->clen);
     if (ret != REDIS_OK) {
         goto error;
     }
@@ -4096,17 +4142,23 @@ int redisClusterAsyncFormattedCommand(redisClusterAsyncContext *acc,
     redisClusterContext *cc;
     int status = REDIS_OK;
     int slot_num;
-    cluster_node *node;
+    redisClusterNode *node;
     redisAsyncContext *ac;
     struct cmd *command = NULL;
     hilist *commands = NULL;
-    cluster_async_data *cad;
+    cluster_async_data *cad = NULL;
 
     if (acc == NULL) {
         return REDIS_ERR;
     }
 
     cc = acc->cc;
+
+    /* Don't accept new commands when the client is about to be shutdown. */
+    if (cc->flags & HIRCLUSTER_FLAG_SHUTDOWN) {
+        __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER, "client closing");
+        return REDIS_ERR;
+    }
 
     if (cc->err) {
         cc->err = 0;
@@ -4160,17 +4212,17 @@ int redisClusterAsyncFormattedCommand(redisClusterAsyncContext *acc,
 
     node = node_get_by_table(cc, (uint32_t)slot_num);
     if (node == NULL) {
-        __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER,
-                                    "node get by table error");
+        /* Initiate a slotmap update since the slot is not served. */
+        throttledUpdateSlotMapAsync(acc, NULL);
+
+        /* node_get_by_table() has set the error on cc. */
+        __redisClusterAsyncSetError(acc, cc->err, cc->errstr);
         goto error;
     }
 
     ac = actx_get_by_node(acc, node);
     if (ac == NULL) {
         /* Specific error already set */
-        goto error;
-    } else if (ac->err) {
-        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
         goto error;
     }
 
@@ -4181,12 +4233,14 @@ int redisClusterAsyncFormattedCommand(redisClusterAsyncContext *acc,
 
     cad->acc = acc;
     cad->command = command;
+    command = NULL; /* Memory ownership moved. */
     cad->callback = fn;
     cad->privdata = privdata;
 
-    status = redisAsyncFormattedCommand(ac, redisClusterAsyncRetryCallback, cad,
-                                        cmd, len);
+    status = redisAsyncFormattedCommand(ac, redisClusterAsyncCallback, cad, cmd,
+                                        len);
     if (status != REDIS_OK) {
+        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
         goto error;
     }
 
@@ -4201,6 +4255,7 @@ oom:
     // passthrough
 
 error:
+    cluster_async_data_free(cad);
     command_destroy(command);
     if (commands != NULL) {
         listRelease(commands);
@@ -4209,26 +4264,27 @@ error:
 }
 
 int redisClusterAsyncFormattedCommandToNode(redisClusterAsyncContext *acc,
-                                            cluster_node *node,
+                                            redisClusterNode *node,
                                             redisClusterCallbackFn *fn,
                                             void *privdata, char *cmd,
                                             int len) {
-    redisClusterContext *cc;
+    redisClusterContext *cc = acc->cc;
     redisAsyncContext *ac;
     int status;
     cluster_async_data *cad = NULL;
     struct cmd *command = NULL;
 
+    /* Don't accept new commands when the client is about to be shutdown. */
+    if (cc->flags & HIRCLUSTER_FLAG_SHUTDOWN) {
+        __redisClusterAsyncSetError(acc, REDIS_ERR_OTHER, "disconnecting");
+        return REDIS_ERR;
+    }
+
     ac = actx_get_by_node(acc, node);
     if (ac == NULL) {
         /* Specific error already set */
         return REDIS_ERR;
-    } else if (ac->err) {
-        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
-        return REDIS_ERR;
     }
-
-    cc = acc->cc;
 
     if (cc->err) {
         cc->err = 0;
@@ -4258,14 +4314,17 @@ int redisClusterAsyncFormattedCommandToNode(redisClusterAsyncContext *acc,
 
     cad->acc = acc;
     cad->command = command;
+    command = NULL; /* Memory ownership moved. */
     cad->callback = fn;
     cad->privdata = privdata;
+    cad->retry_count = NO_RETRY;
 
     status = redisAsyncFormattedCommand(ac, redisClusterAsyncCallback, cad, cmd,
                                         len);
-    if (status != REDIS_OK)
+    if (status != REDIS_OK) {
+        __redisClusterAsyncSetError(acc, ac->err, ac->errstr);
         goto error;
-
+    }
     return REDIS_OK;
 
 oom:
@@ -4273,6 +4332,7 @@ oom:
     // passthrough
 
 error:
+    cluster_async_data_free(cad);
     command_destroy(command);
     return REDIS_ERR;
 }
@@ -4319,7 +4379,7 @@ int redisClusterAsyncCommand(redisClusterAsyncContext *acc,
 }
 
 int redisClusterAsyncCommandToNode(redisClusterAsyncContext *acc,
-                                   cluster_node *node,
+                                   redisClusterNode *node,
                                    redisClusterCallbackFn *fn, void *privdata,
                                    const char *format, ...) {
     int ret;
@@ -4368,17 +4428,43 @@ int redisClusterAsyncCommandArgv(redisClusterAsyncContext *acc,
     return ret;
 }
 
+int redisClusterAsyncCommandArgvToNode(redisClusterAsyncContext *acc,
+                                       redisClusterNode *node,
+                                       redisClusterCallbackFn *fn,
+                                       void *privdata, int argc,
+                                       const char **argv,
+                                       const size_t *argvlen) {
+
+    int ret;
+    char *cmd;
+    int len;
+
+    len = redisFormatCommandArgv(&cmd, argc, argv, argvlen);
+    if (len == -1) {
+        __redisClusterAsyncSetError(acc, REDIS_ERR_OOM, "Out of memory");
+        return REDIS_ERR;
+    }
+
+    ret = redisClusterAsyncFormattedCommandToNode(acc, node, fn, privdata, cmd,
+                                                  len);
+
+    hi_free(cmd);
+
+    return ret;
+}
+
 void redisClusterAsyncDisconnect(redisClusterAsyncContext *acc) {
     redisClusterContext *cc;
     redisAsyncContext *ac;
     dictEntry *de;
-    struct cluster_node *node;
+    redisClusterNode *node;
 
     if (acc == NULL) {
         return;
     }
 
     cc = acc->cc;
+    cc->flags |= HIRCLUSTER_FLAG_SHUTDOWN;
 
     if (cc->nodes == NULL) {
         return;
@@ -4392,13 +4478,11 @@ void redisClusterAsyncDisconnect(redisClusterAsyncContext *acc) {
 
         ac = node->acon;
 
-        if (ac == NULL || ac->err) {
+        if (ac == NULL) {
             continue;
         }
 
         redisAsyncDisconnect(ac);
-
-        node->acon = NULL;
     }
 }
 
@@ -4410,6 +4494,7 @@ void redisClusterAsyncFree(redisClusterAsyncContext *acc) {
     }
 
     cc = acc->cc;
+    cc->flags |= HIRCLUSTER_FLAG_SHUTDOWN;
 
     redisClusterFree(cc);
 
@@ -4417,7 +4502,8 @@ void redisClusterAsyncFree(redisClusterAsyncContext *acc) {
 }
 
 /* Initiate an iterator for iterating over current cluster nodes */
-void initNodeIterator(nodeIterator *iter, redisClusterContext *cc) {
+void redisClusterInitNodeIterator(redisClusterNodeIterator *iter,
+                                  redisClusterContext *cc) {
     iter->cc = cc;
     iter->route_version = cc->route_version;
     dictInitIterator(&iter->di, cc->nodes);
@@ -4427,7 +4513,7 @@ void initNodeIterator(nodeIterator *iter, redisClusterContext *cc) {
 /* Get next node from the iterator
  * The iterator will restart if the routing table is updated
  * before all nodes have been iterated. */
-cluster_node *nodeNext(nodeIterator *iter) {
+redisClusterNode *redisClusterNodeNext(redisClusterNodeIterator *iter) {
     if (iter->retries_left <= 0)
         return NULL;
 
@@ -4453,6 +4539,6 @@ unsigned int redisClusterGetSlotByKey(char *key) {
 }
 
 /* Get node that handles given key string, which can include hash tags */
-cluster_node *redisClusterGetNodeByKey(redisClusterContext *cc, char *key) {
+redisClusterNode *redisClusterGetNodeByKey(redisClusterContext *cc, char *key) {
     return node_get_by_table(cc, keyHashSlot(key, strlen(key)));
 }

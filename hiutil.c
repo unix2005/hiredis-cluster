@@ -37,7 +37,7 @@
 #include <string.h>
 #include <sys/types.h>
 
-#ifndef WIN32
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -51,7 +51,7 @@
 #include "hiutil.h"
 #include "win32.h"
 
-#ifndef WIN32
+#ifndef _WIN32
 int hi_set_blocking(int sd) {
     int flags;
 
@@ -308,44 +308,7 @@ void hi_assert(const char *cond, const char *file, int line, int panic) {
     abort();
 }
 
-static int _vscnprintf(char *buf, size_t size, const char *fmt, va_list args) {
-    int n;
-
-    n = vsnprintf(buf, size, fmt, args);
-
-    /*
-     * The return value is the number of characters which would be written
-     * into buf not including the trailing '\0'. If size is == 0 the
-     * function returns 0.
-     *
-     * On error, the function also returns 0. This is to allow idiom such
-     * as len += _vscnprintf(...)
-     *
-     * See: http://lwn.net/Articles/69419/
-     */
-    if (n <= 0) {
-        return 0;
-    }
-
-    if (n < (int)size) {
-        return n;
-    }
-
-    return (int)(size - 1);
-}
-
-int _scnprintf(char *buf, size_t size, const char *fmt, ...) {
-    va_list args;
-    int n;
-
-    va_start(args, fmt);
-    n = _vscnprintf(buf, size, fmt, args);
-    va_end(args);
-
-    return n;
-}
-
-#ifndef WIN32
+#ifndef _WIN32
 /*
  * Send n bytes on a blocking descriptor
  */
@@ -410,7 +373,7 @@ ssize_t _hi_recvn(int sd, void *vptr, size_t n) {
  */
 int64_t hi_usec_now(void) {
     int64_t usec;
-#ifdef _MSC_VER
+#ifdef _WIN32
     LARGE_INTEGER counter, frequency;
 
     if (!QueryPerformanceCounter(&counter) ||

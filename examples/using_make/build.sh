@@ -8,7 +8,7 @@ script_dir=$(realpath "${0%/*}")
 repo_dir=$(git rev-parse --show-toplevel)
 
 # Download hiredis
-hiredis_version=1.0.0
+hiredis_version=1.3.0
 curl -L https://github.com/redis/hiredis/archive/v${hiredis_version}.tar.gz | tar -xz -C ${script_dir}
 
 # Build and install downloaded hiredis using GNU Make
@@ -20,7 +20,7 @@ make -C ${script_dir}/hiredis-${hiredis_version} \
 
 # Build and install hiredis-cluster from the repo using GNU Make
 make -C ${repo_dir} \
-     CFLAGS="-I${script_dir}/install/usr/local/include -D_XOPEN_SOURCE=600" \
+     CFLAGS="-I${script_dir}/install/usr/local/include" \
      LDFLAGS="-L${script_dir}/install/usr/local/lib" \
      USE_SSL=1 \
      DESTDIR=${script_dir}/install \
